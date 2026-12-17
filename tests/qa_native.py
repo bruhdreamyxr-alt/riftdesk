@@ -5,14 +5,17 @@ Run under a normal Tk display (or private Xorg/Xvfb), from any directory:
     python3 -B tests/qa_native.py --layout-only  # baseline geometry only
     python3 -B tests/qa_native.py --case queued    # run one case while UI is iterating
     python3 -B tests/qa_native.py --without-layout  # control semantics only
+    py -3 -B tests/qa_native.py --installed-vulkan  # real installed RIFE 4.26 on Windows
 
 The synthetic tests use real FFmpeg/ffprobe, native Tk widgets and the app's actual
-queues. RIFE is a slow frame-copying child; these are NOT GPU or throughput tests.
+queues. The default RIFE fixture is a slow frame-copying child. The optional
+installed-Vulkan run tests real inference, but is not a throughput benchmark.
 No user media, install, browser, or network is used.
 """
 from __future__ import annotations
 
 import contextlib
+from fractions import Fraction
 from pathlib import Path
 import shutil
 import subprocess
@@ -28,7 +31,7 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 import app as backend
 import desktop
-from qa_integrated import FAKE_CLI, synthetic
+from qa_integrated import FAKE_CLI, synthetic, verify_output
 
 
 class DisplayTests:
@@ -138,6 +141,33 @@ class DisplayTests:
                     assert self.ui.cancel_active_button.instate(["disabled"]), "Idle Cancel should not be actionable"
         self.root.tk.call("tk", "scaling", previous)
         print("Native geometry: key controls fully visible across window sizes and Tk scales")
+
+    def preview_and_export(self):
+        assert self.ui.go.instate(["disabled"])
+        self.ui.advanced()
+        self.root.update()
+        assert self.ui.advanced_window.winfo_ismapped()
+        choices = tuple(self.ui.modelbox.cget("values"))
+        assert any("VapourSynth" in name for name in choices), choices
+        assert any("DAIN" in name for name in choices), choices
+        self.ui.advanced_window.destroy()
+        with patch.object(desktop.filedialog, "askopenfilenames", return_value=(str(self.source),)):
+            self.button("pick")
+        self.spin(lambda: not self.ui.preview_pending and self.ui.preview_results,
+                  "Source FPS preview did not return")
+        assert self.ui.rate_source.cget("text") == "24"
+        for f in (2, 3, 4, 8, 16, 2):
+            self.ui.factorbox.current(self.ui.factors().index(f))
+            self.ui.factorbox.event_generate("<<ComboboxSelected>>")
+            self.root.update()
+            assert self.ui.rate_summary()[1] == [Fraction(24 * f)]
+            assert self.ui.rate_output.cget("text") == str(24 * f), f
+        self.button("go")
+        job = self.spin(lambda: self.active(status="done") or self.active(status="failed"),
+                        "Export did not finish", timeout=35)
+        assert job.status == "done", self.ui.current_jobs()
+        assert verify_output(job.output, self.source, 2, True) == (96, Fraction(48))
+        print("Native Settings and backend list, 24 FPS source, multiplier preview and 48 FPS export passed")
 
     def cancel_interpolating(self):
         # Check a real child is killed and partial frames aren't published, not just status labels.
@@ -319,9 +349,11 @@ class DisplayTests:
 def main():
     if shutil.which("ffmpeg") is None or shutil.which("ffprobe") is None:
         raise SystemExit("FFmpeg and ffprobe are required")
-    if not (sys.platform.startswith("linux") or sys.platform == "darwin"):
-        raise SystemExit("The fake CLI is a POSIX executable text fixture; use a Unix Tk QA host.")
-    cases = ("interpolate", "probe", "decode", "encode", "queued", "queue-all", "import", "import-parallel")
+    installed = "--installed-vulkan" in sys.argv
+    if not installed and not (sys.platform.startswith("linux") or sys.platform == "darwin"):
+        raise SystemExit("Use --installed-vulkan on Windows; the fake CLI requires POSIX.")
+    cases = ("preview-export", "interpolate", "probe", "decode", "encode", "queued", "queue-all",
+             "import", "import-parallel")
     selected = sys.argv[sys.argv.index("--case")+1] if "--case" in sys.argv else None
     legacy = "--layout-only" in sys.argv
     changes = "--without-layout" not in sys.argv
@@ -331,26 +363,36 @@ def main():
         cases_to_run = (("layout",) if changes else ()) + (() if legacy else cases)
         for case in cases_to_run:
             subprocess.run([sys.executable, "-B", "-u", __file__, "--case", case,
-                            *(["--layout-only"] if legacy else [])], check=True, timeout=50)
-        print("Native QA suite PASS (real Tk/FFmpeg with deliberately simulated RIFE; no GPU benchmark)")
+                            *(["--layout-only"] if legacy else []),
+                            *(["--installed-vulkan"] if installed else [])], check=True, timeout=60)
+        print("Native QA suite PASS (real Tk and FFmpeg; no throughput benchmark)")
         return
     if selected not in cases + ("layout",):
         raise SystemExit("Unknown test case " + selected)
     with tempfile.TemporaryDirectory(prefix="riftdesk-native-qa-") as tmp:
         base = Path(tmp)
-        model = base / "rife-v4.26"
-        model.mkdir()
-        for name in ("flownet.param", "flownet.bin"):
-            (model / name).write_bytes(b"Offline test fixture, not a real model.")
-        exe = base / "simulated-rife"
-        exe.write_text(FAKE_CLI.replace("time.sleep(.023)", "time.sleep(.060)"), encoding="utf-8")
-        exe.chmod(0o755)
+        if installed:
+            bundle = ROOT / "bin" / "vulkan426"
+            model = bundle / "rife-v4.26"
+            exe = bundle / ("rife-ncnn-vulkan.exe" if sys.platform == "win32" else "rife-ncnn-vulkan")
+            if not exe.is_file() or not model.is_dir():
+                raise SystemExit("Set up RIFE 4.26 Vulkan under bin/vulkan426 before running this suite.")
+        else:
+            model = base / "rife-v4.26"
+            model.mkdir()
+            for name in ("flownet.param", "flownet.bin"):
+                (model / name).write_bytes(b"Offline test fixture, not a real model.")
+            exe = base / "simulated-rife"
+            exe.write_text(FAKE_CLI.replace("time.sleep(.023)", "time.sleep(.060)"), encoding="utf-8")
+            exe.chmod(0o755)
         source = synthetic(base, "24", 48)
         job_dir = base / selected
         tester = DisplayTests(job_dir, model, exe, source)
         try:
             if selected == "layout":
                 tester.layout(legacy_only=legacy)
+            elif selected == "preview-export":
+                tester.preview_and_export()
             elif selected == "interpolate":
                 tester.cancel_interpolating()
             elif selected in ("probe", "decode", "encode"):
@@ -362,7 +404,8 @@ def main():
                 tester.cancel_importing(job_dir, concurrent=selected == "import-parallel")
         finally:
             tester.close()
-    print("Native QA PASS (synthetic source, real Tk/FFmpeg, deliberately simulated RIFE)")
+    print("Native QA PASS (synthetic video, real Tk/FFmpeg, "
+          + ("installed" if installed else "simulated") + " RIFE)")
 
 
 if __name__ == "__main__":

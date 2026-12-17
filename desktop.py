@@ -22,11 +22,12 @@ from tkinter import filedialog, messagebox, ttk
 from app import ALLOWED_EXT, CONTROL, MAX_ACTIVE, MAX_BYTES, ROOT, TERMINAL, App, clean_error
 from pipeline import probe
 
-BG, PANEL, CARD, BORDER = "#111319", "#1b1f28", "#222734", "#373f50"
-TEXT, MUTED, ACCENT, INK = "#f4f6fb", "#b8c0ce", "#ffbd5b", "#241503"
-GOOD, WARN, BAD = "#99e4b8", "#ffd28f", "#ffada4"
-RATE_BG, RATE_LINE = "#252735", "#42465a"
-CONTROL_EDGE = "#69758a"
+BG, PANEL, CARD, BORDER = "#111419", "#1a1f27", "#252c37", "#394552"
+TEXT, MUTED, ACCENT, INK = "#f0f5fb", "#b6c3d0", "#a4e9c4", "#152d24"
+LIVE, FOCUS = "#9edcff", "#a4e9c4"
+GOOD, WARN, BAD = "#a4e9c4", "#ffd38e", "#ffb1a9"
+RATE_BG, RATE_LINE = "#202a32", "#40596a"
+CONTROL_EDGE = "#687a8b"
 FONT, MONO = ("Segoe UI", 10), ("Cascadia Mono", 12)
 STATUS = {
     "queued": "Queued", "probing": "Analyzing", "decoding": "Decoding",
@@ -234,36 +235,55 @@ class Desktop:
     def styles(self):
         style = ttk.Style(self.root)
         style.theme_use("clam")
-        for name, fg, bg in (("TButton", TEXT, CARD), ("Accent.TButton", INK, ACCENT),
-                             ("Stop.TButton", BAD, "#422b32")):
+        for name, fg, bg, hover in (
+            ("TButton", TEXT, CARD, "#303b49"),
+            ("Accent.TButton", INK, ACCENT, "#cef8e0"),
+            ("Stop.TButton", BAD, "#412b32", "#583842"),
+        ):
+            busy = name.startswith("Accent")
             style.configure(name, background=bg, foreground=fg, bordercolor=CONTROL_EDGE,
-                            darkcolor=CONTROL_EDGE, lightcolor=BORDER, focuscolor=ACCENT,
-                            padding=(9, 4), font=("Segoe UI Semibold", 10))
-            style.map(name, background=[("disabled", BORDER), ("active", "#ffe0a2" if name.startswith("Accent") else
-                                "#633a43" if name.startswith("Stop") else "#354159")],
-                      foreground=[("disabled", MUTED)], bordercolor=[("focus", ACCENT)])
-        style.configure("TCombobox", fieldbackground=CARD, background=CARD,
-                        foreground=TEXT, arrowcolor=TEXT, bordercolor=CONTROL_EDGE,
-                        darkcolor=CONTROL_EDGE, lightcolor=BORDER, padding=5)
+                            darkcolor=bg, lightcolor=bg, focuscolor=FOCUS,
+                            padding=(11, 5) if busy else (9, 4),
+                            font=("Segoe UI Semibold", 10))
+            style.map(name, background=[("disabled", "#29313c"), ("pressed", hover),
+                                       ("active", hover)],
+                      foreground=[("disabled", "#a4afbf")],
+                      bordercolor=[("disabled", BORDER), ("focus", FOCUS), ("active", FOCUS)])
+        style.configure("TCombobox", fieldbackground=CARD, background=CARD, foreground=TEXT,
+                        arrowcolor=TEXT, bordercolor=CONTROL_EDGE, darkcolor=CARD, lightcolor=CARD,
+                        padding=(6, 4))
         style.map("TCombobox", fieldbackground=[("readonly", CARD)], foreground=[("readonly", TEXT)],
                   selectbackground=[("readonly", CARD)], selectforeground=[("readonly", TEXT)],
-                  bordercolor=[("focus", ACCENT)])
+                  bordercolor=[("focus", FOCUS)], arrowcolor=[("active", ACCENT)])
         self.root.option_add("*TCombobox*Listbox.background", CARD)
         self.root.option_add("*TCombobox*Listbox.foreground", TEXT)
-        self.root.option_add("*TCombobox*Listbox.selectBackground", BORDER)
+        self.root.option_add("*TCombobox*Listbox.selectBackground", "#324553")
         self.root.option_add("*TCombobox*Listbox.selectForeground", TEXT)
-        style.configure("Treeview", background=PANEL, fieldbackground=PANEL,
-                        foreground=TEXT, bordercolor=BORDER, darkcolor=BORDER, lightcolor=BORDER,
-                        rowheight=25, font=FONT)
-        style.map("Treeview", background=[("selected", "#333e55")], foreground=[("selected", TEXT)])
+        style.configure("Treeview", background=PANEL, fieldbackground=PANEL, foreground=TEXT,
+                        bordercolor=BORDER, darkcolor=PANEL, lightcolor=PANEL,
+                        rowheight=max(25, round(self.root.winfo_fpixels("1p") * 18)), font=FONT)
+        style.map("Treeview", background=[("selected", "#324553")],
+                  foreground=[("selected", TEXT)], bordercolor=[("focus", FOCUS)])
         style.configure("Treeview.Heading", background=CARD, foreground=TEXT,
-                        bordercolor=BORDER, darkcolor=BORDER, lightcolor=BORDER,
-                        padding=(7, 3), font=("Segoe UI Semibold", 9))
+                        bordercolor=BORDER, darkcolor=CARD, lightcolor=CARD,
+                        padding=(8, 4), font=("Segoe UI Semibold", 9))
         style.configure("Vertical.TScrollbar", background=CARD, troughcolor=BG,
-                        bordercolor=BORDER, darkcolor=BORDER, lightcolor=BORDER, arrowcolor=MUTED)
-        style.configure("Render.Horizontal.TProgressbar", background=ACCENT,
-                        lightcolor=ACCENT, darkcolor=ACCENT, troughcolor=CARD, bordercolor=CARD, thickness=7)
-        style.configure("TCheckbutton", background=PANEL, foreground=TEXT, indicatorcolor=BG)
+                        bordercolor=BORDER, darkcolor=CARD, lightcolor=CARD, arrowcolor=MUTED)
+        style.layout("Queue.Vertical.TScrollbar", [
+            ("Vertical.Scrollbar.trough", {"sticky": "ns", "children": [
+                ("Vertical.Scrollbar.thumb", {"sticky": "nswe", "unit": 1}),
+            ]}),
+        ])
+        style.configure("Queue.Vertical.TScrollbar", background=CONTROL_EDGE, troughcolor=PANEL,
+                        bordercolor=PANEL, darkcolor=CONTROL_EDGE, lightcolor=CONTROL_EDGE,
+                        relief="flat", gripcount=0, width=10)
+        style.map("Queue.Vertical.TScrollbar", background=[("pressed", FOCUS), ("active", MUTED)],
+                  darkcolor=[("pressed", FOCUS), ("active", MUTED)],
+                  lightcolor=[("pressed", FOCUS), ("active", MUTED)])
+        style.configure("Render.Horizontal.TProgressbar", background=LIVE,
+                        lightcolor=LIVE, darkcolor=LIVE, troughcolor=CARD, bordercolor=CARD, thickness=6)
+        style.configure("TCheckbutton", background=PANEL, foreground=TEXT, indicatorcolor=BG,
+                        focuscolor=FOCUS)
         style.map("TCheckbutton", background=[("active", PANEL)], indicatorcolor=[("selected", ACCENT)])
 
     def label(self, parent, text="", font=FONT, tone=TEXT, **kwargs):
@@ -278,129 +298,156 @@ class Desktop:
                           style="Accent.TButton" if primary else "TButton")
 
     def build(self):
+        heading = ("Segoe UI Semibold", 13)
+        small = ("Segoe UI", 9)
+        strong_small = ("Segoe UI Semibold", 9)
         head = tk.Frame(self.root, bg=BG)
-        head.pack(fill="x", padx=20, pady=(8, 8))
-        mark = tk.Label(head, text="R", bg=ACCENT, fg=INK, font=("Segoe UI Semibold", 16),
-                        width=2, height=1)
-        mark.pack(side="left", padx=(0, 11))
-        brand = tk.Frame(head, bg=BG)
-        brand.pack(side="left", fill="y")
-        self.label(brand, "RiftDesk", ("Segoe UI Semibold", 18)).pack(anchor="w")
-        self.label(head, "FRAME LAB", ("Segoe UI Semibold", 8), MUTED).pack(side="left", padx=11)
-
+        head.pack(fill="x", padx=18, pady=(10, 10))
+        symbol = tk.Canvas(head, width=32, height=32, bg=BG, highlightthickness=0, takefocus=False)
+        symbol.create_rectangle(1, 1, 31, 31, fill=ACCENT, outline="")
+        for x, y in ((8, 18), (14, 13), (20, 8)):
+            symbol.create_rectangle(x, y, x + 3, y + 5, fill=INK, outline="")
+        symbol.pack(side="left", padx=(0, 10))
+        self.label(head, "RiftDesk", ("Segoe UI Semibold", 20)).pack(side="left")
+        self.label(head, "Frame interpolation", small, MUTED).pack(side="left", padx=(12, 0))
         self.action(head, "Setup", self.setup).pack(side="right", padx=(7, 0))
         self.action(head, "Settings", self.advanced).pack(side="right", padx=(7, 0))
-        self.ready_label = self.label(head, "Checking tools…", FONT, WARN)
-        self.ready_label.pack(side="right", padx=(9, 4))
+        self.ready_label = tk.Label(head, text="Checking tools...", font=strong_small,
+                                    bg=CARD, fg=WARN, padx=9, pady=4)
+        self.ready_label.pack(side="right", padx=(5, 4))
 
         layout = tk.Frame(self.root, bg=BG)
-        layout.pack(expand=True, fill="both", padx=20, pady=(0, 8))
+        layout.pack(expand=True, fill="both", padx=18, pady=(0, 10))
 
         render = self.box(layout)
         render.pack(fill="x")
-        top = tk.Frame(render, bg=PANEL)
-        top.pack(fill="x", padx=14, pady=(7, 4))
-        self.pick = self.action(top, "Add videos…", self.pick_clips)
+        render_head = tk.Frame(render, bg=PANEL)
+        render_head.pack(fill="x", padx=12, pady=(8, 4))
+        self.label(render_head, "New render", heading).pack(side="left")
+        self.engine_summary = self.label(render_head, "", small, MUTED)
+        self.engine_summary.pack(side="right")
+
+        inputs = tk.Frame(render, bg=PANEL)
+        inputs.pack(fill="x", padx=12, pady=(0, 7))
+        self.pick = self.action(inputs, "Add videos...", self.pick_clips)
         self.pick.pack(side="left")
-        # Buttons on the right reserve space before the filename spans the rest.
-        self.go = self.action(top, "Start render", self.submit, True)
-        self.go.pack(side="right")
-        self.factorbox = ttk.Combobox(top, textvariable=self.factor, values=("2×", "3×", "4×"),
-                                      state="readonly", width=4)
-        self.factorbox.pack(side="right", padx=(4, 8))
-        self.label(top, "Multiplier", font=("Segoe UI Semibold", 9), tone=MUTED).pack(side="right")
-        self.clip_label = self.label(top, "Choose one or more videos", tone=MUTED,
-                                     font=("Segoe UI", 10), justify="left")
+        self.rate_details_button = self.action(inputs, "Rate details...", self.preview_details)
+        self.rate_details_button.pack(side="right")
+        self.clip_label = self.label(inputs, "Choose one or more videos", font=FONT, tone=MUTED,
+                                     justify="left")
         self.clip_label.pack(side="left", fill="x", expand=True, padx=10)
-        top.bind("<Configure>", lambda ev: self.clip_label.configure(wraplength=max(120, ev.width - 450)))
+        inputs.bind("<Configure>", lambda ev: self.clip_label.configure(
+            wraplength=max(100, ev.width - self.pick.winfo_reqwidth() -
+                           self.rate_details_button.winfo_reqwidth() - 24)))
 
         ratecard = tk.Frame(render, bg=RATE_BG, highlightthickness=1, highlightbackground=RATE_LINE)
-        ratecard.pack(fill="x", padx=14, pady=(1, 6))
-        self.rate_details_button = self.action(ratecard, "Rate details…", self.preview_details)
-        self.rate_details_button.pack(side="right", padx=5, pady=3)
-        group = tk.Frame(ratecard, bg=RATE_BG)
-        group.pack(side="left", padx=8)
-        self.label(group, "Source FPS", font=("Segoe UI Semibold", 9), tone=MUTED).pack(side="left")
-        self.rate_source = self.label(group, "—", font=("Segoe UI Semibold", 12))
-        self.rate_source.pack(side="left", padx=(5, 6))
-        self.label(group, "→", font=("Segoe UI", 13), tone=MUTED).pack(side="left", padx=4)
-        self.label(group, "Output FPS", font=("Segoe UI Semibold", 9), tone=MUTED).pack(side="left", padx=(5, 0))
-        self.rate_output = self.label(group, "—", font=("Segoe UI Semibold", 12), tone=ACCENT)
-        self.rate_output.pack(side="left", padx=6)
-        self.rate_note = self.label(ratecard, "Add a video to preview its output frame rate.", tone=MUTED,
-                                    font=("Segoe UI", 9), justify="left", wraplength=350)
-        self.rate_note.pack(side="left", fill="x", expand=True, padx=(2, 0))
-        ratecard.bind("<Configure>", lambda ev: self.rate_note.configure(wraplength=max(120, ev.width - group.winfo_reqwidth() - 144)))
+        ratecard.pack(fill="x", padx=12, pady=(0, 5))
+        self.go = self.action(ratecard, "Start render", self.submit, True)
+        self.go.pack(side="right", padx=(8, 8), pady=5)
+        factor = tk.Frame(ratecard, bg=RATE_BG)
+        factor.pack(side="right", padx=(8, 0))
+        self.label(factor, "Multiplier", strong_small, MUTED).pack(side="left", padx=(0, 6))
+        self.factorbox = ttk.Combobox(factor, textvariable=self.factor, values=("2x", "3x", "4x"),
+                                      state="readonly", width=4)
+        self.factorbox.pack(side="left", pady=4)
+        rates = tk.Frame(ratecard, bg=RATE_BG)
+        rates.pack(side="left", fill="x", expand=True, padx=(10, 3), pady=2)
+        self.label(rates, "Source FPS", strong_small, MUTED).pack(side="left")
+        self.rate_source = self.label(rates, "-", ("Segoe UI Semibold", 17))
+        self.rate_source.pack(side="left", padx=(7, 10))
+        self.label(rates, "→", ("Segoe UI", 13), MUTED).pack(side="left", padx=(0, 10))
+        self.label(rates, "Output FPS", strong_small, MUTED).pack(side="left")
+        self.rate_output = self.label(rates, "-", ("Segoe UI Semibold", 17), ACCENT)
+        self.rate_output.pack(side="left", padx=(7, 0))
+        self.rate_note = self.label(render, "Add a video to preview its output frame rate.",
+                                    small, MUTED, justify="left", wraplength=750)
+        self.rate_note.pack(fill="x", padx=13, pady=(0, 6))
+        render.bind("<Configure>", lambda ev: self.rate_note.configure(wraplength=max(200, ev.width - 28)))
 
         monitor = self.box(layout)
         monitor.pack(fill="x", pady=(8, 0))
         title = tk.Frame(monitor, bg=PANEL)
-        title.pack(fill="x", padx=14, pady=(6, 4))
-        self.label(title, "Current render", ("Segoe UI Semibold", 15)).pack(side="left")
-        self.phase = self.label(title, "Idle", ("Segoe UI Semibold", 10), ACCENT)
-        self.phase.pack(side="left", padx=12)
-        self.progress_label = self.label(title, "", ("Segoe UI", 9), MUTED)
-        self.progress_label.pack(side="left")
+        title.pack(fill="x", padx=12, pady=(7, 3))
+        self.label(title, "Render monitor", heading).pack(side="left")
+        self.phase = tk.Label(title, text="Idle", font=strong_small, fg=MUTED,
+                              bg=CARD, padx=7, pady=3)
+        self.phase.pack(side="left", padx=(10, 0))
         self.cancel_active_button = ttk.Button(title, text="Cancel active", style="Stop.TButton",
                                                 command=self.cancel_active, takefocus=True)
         self.cancel_active_button.pack(side="right")
         self.cancel_import_button = self.action(title, "Cancel file import", self.cancel_import)
-        self.cancel_import_button.pack(side="right", padx=(0, 7))
-        self.cancel_import_button.pack_forget()
 
         chart = tk.Frame(monitor, bg=PANEL)
-        chart.pack(fill="x", padx=14, pady=(1, 5))
+        chart.pack(fill="x", padx=12, pady=(0, 4))
         stats = tk.Frame(chart, bg=PANEL)
         stats.pack(side="left", fill="x")
-        big = tk.Frame(stats, bg=PANEL, padx=0)
-        big.grid(row=0, column=0, sticky="w", padx=(0, 22))
-        self.speed_head = self.label(big, "Processing FPS", ("Segoe UI Semibold", 9), MUTED)
+        big = tk.Frame(stats, bg=PANEL)
+        big.grid(row=0, column=0, sticky="w", padx=(0, 18))
+        self.speed_head = self.label(big, "Processing FPS", strong_small, MUTED)
         self.speed_head.pack(anchor="w")
-        self.speed = self.label(big, "—", ("Segoe UI Semibold", 21))
+        self.speed = self.label(big, "-", ("Segoe UI Semibold", 23), LIVE)
         self.speed.pack(anchor="w")
         self.small_stats = {}
         for i, caption in enumerate(("Source FPS", "Output FPS", "Elapsed", "RIFE ETA"), start=1):
             cell = tk.Frame(stats, bg=PANEL)
             cell.grid(row=0, column=i, sticky="w", padx=(0, 14))
-            self.label(cell, caption, tone=MUTED, font=("Segoe UI", 9)).pack(anchor="w")
-            self.small_stats[caption] = self.label(cell, "—", font=MONO)
-            self.small_stats[caption].pack(anchor="w", pady=(5, 0))
-        self.canvas = tk.Canvas(chart, bg=PANEL, borderwidth=0, highlightthickness=0, width=110, height=46)
+            self.label(cell, caption, small, MUTED).pack(anchor="w")
+            self.small_stats[caption] = self.label(cell, "-", font=MONO)
+            self.small_stats[caption].pack(anchor="w", pady=(3, 0))
+        self.canvas = tk.Canvas(chart, bg=PANEL, borderwidth=0, highlightthickness=0, width=80, height=40)
         self.trace_container = chart
-        self.canvas.pack(side="right", fill="both", expand=True, padx=(7, 0))
+        self.canvas.pack(side="right", fill="both", expand=True, padx=(4, 0))
         self.canvas.bind("<Configure>", lambda _e: self.paint_chart())
 
-        self.progress = ttk.Progressbar(monitor, maximum=100, style="Render.Horizontal.TProgressbar")
-        self.progress.pack(fill="x", padx=14, pady=(0, 6))
-        self.message = self.label(monitor, "Add videos to get started.", font=("Segoe UI", 9),
-                                  tone=TEXT, wraplength=690, justify="left")
-        self.message.pack(fill="x", padx=14)
-        monitor.bind("<Configure>", lambda ev: self.message.configure(wraplength=max(270, ev.width - 32)))
-        self.resources = self.label(monitor, "GPU inference · CPU preparation and export", font=("Segoe UI", 9), tone=MUTED)
-        self.resources.pack(fill="x", padx=14, pady=(3, 6))
+        meter = tk.Frame(monitor, bg=PANEL)
+        meter.pack(fill="x", padx=12, pady=(0, 3))
+        self.progress_label = self.label(meter, "", small, MUTED)
+        self.progress_label.pack(side="right", padx=(8, 0))
+        self.progress = ttk.Progressbar(meter, maximum=100, style="Render.Horizontal.TProgressbar")
+        self.progress.pack(side="left", fill="x", expand=True)
+        self.message = self.label(monitor, "Add a video to begin.", strong_small,
+                                  wraplength=690, justify="left")
+        self.message.pack(fill="x", padx=12)
+        monitor.bind("<Configure>", lambda ev: self.message.configure(wraplength=max(250, ev.width - 28)))
+        self.resources = self.label(monitor, "System resources update during rendering.", small, MUTED)
+        self.resources.pack(fill="x", padx=12, pady=(1, 6))
 
         queue_box = self.box(layout)
         queue_box.pack(fill="both", expand=True, pady=(8, 0))
         bar = tk.Frame(queue_box, bg=PANEL)
-        bar.pack(fill="x", padx=13, pady=(5, 5))
-        self.queue_title = self.label(bar, "Render queue", ("Segoe UI Semibold", 13))
+        bar.pack(fill="x", padx=12, pady=(6, 5))
+        self.queue_title = self.label(bar, "Render queue", heading)
         self.queue_title.pack(side="left")
-        filterbox = ttk.Combobox(bar, textvariable=self.filter, state="readonly", width=10,
+        filterbox = ttk.Combobox(bar, textvariable=self.filter, state="readonly", width=11,
                                  values=("All jobs", "In progress", "Completed", "Failed", "Cancelled"))
         filterbox.pack(side="right")
         filterbox.bind("<<ComboboxSelected>>", lambda _e: self.refresh())
-        self.cancel_queue_button = self.action(bar, "Cancel queue…", self.cancel_all)
-        self.cancel_queue_button.pack(side="right", padx=7)
+        self.cancel_queue_button = self.action(bar, "Cancel queue...", self.cancel_all)
+        self.cancel_queue_button.pack(side="right", padx=(0, 7))
+
+        actions = tk.Frame(queue_box, bg=PANEL)
+        actions.pack(side="bottom", fill="x", padx=12, pady=6)
+        self.action(actions, "Output folder", self.open_output).pack(side="right")
+        self.dest = self.action(actions, "Change folder...", self.pick_output)
+        self.dest.pack(side="right", padx=(7, 7))
+        self.result_button = self.action(actions, "Open video", self.open_result)
+        self.result_button.pack(side="right")
+        self.cancel_button = self.action(actions, "Cancel selected", self.cancel_selected)
+        self.cancel_button.pack(side="left")
+        self.label(actions, textvariable=self.notice, tone=MUTED, font=small).pack(
+            side="left", fill="x", expand=True, padx=9)
         listing = tk.Frame(queue_box, bg=PANEL)
-        listing.pack(fill="both", expand=True, padx=13)
-        self.tree = ttk.Treeview(listing, columns=("name", "stage", "source", "out"), show="headings", height=3)
+        listing.pack(fill="both", expand=True, padx=12)
+        self.tree = ttk.Treeview(listing, columns=("name", "stage", "source", "out"), show="headings",
+                                 height=3)
         self.tree.pack(side="left", fill="both", expand=True)
-        scrollbar = ttk.Scrollbar(listing, command=self.tree.yview)
+        scrollbar = ttk.Scrollbar(listing, orient="vertical", command=self.tree.yview,
+                                  style="Queue.Vertical.TScrollbar")
         scrollbar.pack(side="right", fill="y")
         self.tree.configure(yscrollcommand=scrollbar.set)
         for col, caption, width, minimum in (("name", "Video", 260, 140), ("stage", "Status", 135, 95),
                                              ("source", "Source FPS", 95, 70), ("out", "Output FPS", 95, 70)):
-            self.tree.heading(col, text=caption)
+            self.tree.heading(col, text=caption, anchor="w" if col in {"name", "stage"} else "center")
             self.tree.column(col, width=width, minwidth=minimum, stretch=col in {"name", "stage"},
                              anchor="w" if col in {"name", "stage"} else "center")
         self.tree.bind("<<TreeviewSelect>>", self.tree_selection)
@@ -408,18 +455,7 @@ class Desktop:
         self.tree.bind("<Return>", lambda _e: self.open_result())
         self.tree.tag_configure("done", foreground=GOOD)
         self.tree.tag_configure("failed", foreground=BAD)
-        self.queue_empty = self.label(listing, "Queued videos will appear here.", ("Segoe UI", 9), MUTED)
-        actions = tk.Frame(queue_box, bg=PANEL)
-        actions.pack(side="bottom", before=listing, fill="x", padx=13, pady=5)
-        self.action(actions, "Output folder", self.open_output).pack(side="right")
-        self.dest = self.action(actions, "Change folder…", self.pick_output)
-        self.dest.pack(side="right", padx=6)
-        self.result_button = self.action(actions, "Open video", self.open_result)
-        self.result_button.pack(side="right", padx=7)
-        self.cancel_button = self.action(actions, "Cancel selected", self.cancel_selected)
-        self.cancel_button.pack(side="left")
-        self.label(actions, textvariable=self.notice, tone=MUTED, font=("Segoe UI", 9)).pack(
-            side="left", fill="x", expand=True, padx=10)
+        self.queue_empty = self.label(listing, "Renders appear here when you start a job.", small, MUTED)
 
     def advanced(self):
         old = getattr(self, "advanced_window", None)
@@ -429,30 +465,33 @@ class Desktop:
             return
         w = self.advanced_window = tk.Toplevel(self.root)
         w.title("RiftDesk · Settings")
-        w.geometry("570x445")
-        w.minsize(520, 410)
-        w.configure(bg=PANEL, padx=17, pady=13)
+        w.geometry("565x390")
+        w.minsize(520, 365)
+        w.configure(bg=PANEL, padx=18, pady=15)
         w.transient(self.root)
         w.bind("<Escape>", lambda _event: w.destroy())
-        self.label(w, "Render settings", ("Segoe UI Semibold", 17)).pack(anchor="w", pady=(0, 10))
+        self.label(w, "Render settings", ("Segoe UI Semibold", 17)).pack(anchor="w", pady=(0, 3))
+        self.label(w, "Changes apply to new renders.", ("Segoe UI", 9), MUTED).pack(anchor="w", pady=(0, 11))
         for name, var, values in (
             ("Interpolation model", self.model, tuple(self.models)),
-            ("Encoding preset", self.preset, ("Fast", "Balanced", "High")),
+            ("Render preset", self.preset, ("Fast", "Balanced", "High")),
             ("GPU index", self.gpu, ("Auto",) + tuple(str(i) for i in range(16))),
         ):
             self.label(w, name, ("Segoe UI Semibold", 10)).pack(fill="x")
             select = ttk.Combobox(w, textvariable=var, values=values, state="readonly")
-            select.pack(fill="x", pady=(4, 11))
+            select.pack(fill="x", pady=(3, 9))
             select.bind("<<ComboboxSelected>>", lambda _event: self.control_state())
             if var is self.model:
                 self.modelbox = select
-        ttk.Checkbutton(w, text="Keep source audio", variable=self.audio).pack(anchor="w", pady=(0, 11))
-        self.label(w, "The GPU creates new frames. FFmpeg uses the CPU for preparation, "
-                   "and exports with CPU H.264 or available hardware acceleration. "
-                   "System RAM usage and scratch-disk activity vary by clip.",
-                   tone=MUTED, justify="left", wraplength=500).pack(fill="x")
-        self.label(w, textvariable=self.path_label, tone=MUTED, font=("Segoe UI", 9)).pack(fill="x", pady=(7, 0))
-        self.action(w, "Done", w.destroy, True).pack(anchor="e", pady=(12, 0))
+        ttk.Checkbutton(w, text="Keep source audio", variable=self.audio).pack(anchor="w", pady=(0, 8))
+        hint = self.label(w, "Preset affects export speed and compression. CUDA Fast can also change inference precision.",
+                          ("Segoe UI", 9), MUTED, justify="left", wraplength=520)
+        hint.pack(fill="x")
+        w.bind("<Configure>", lambda ev: hint.configure(wraplength=max(180, ev.width - 38))
+               if ev.widget is w else None)
+        self.label(w, textvariable=self.path_label, tone=MUTED, font=("Segoe UI", 9)).pack(
+            fill="x", pady=(7, 0))
+        self.action(w, "Done", w.destroy, True).pack(anchor="e", pady=(8, 0))
 
     def factors(self):
         model = self.models.get(self.model.get(), {})
@@ -676,6 +715,7 @@ class Desktop:
         missing = not self.tool_state.get("ffmpeg") or not model.get("available")
         self.ready_label.configure(text="Setup needed" if missing else "Tools found",
                                    fg=WARN if missing else GOOD)
+        self.engine_summary.configure(text=f"{model.get('label', 'No model')}  ·  {self.preset.get()}")
         factors = self.factors()
         if self.current_factor_values != factors:
             self.current_factor_values = factors
@@ -913,8 +953,8 @@ class Desktop:
         for p, value in enumerate(self.trace):
             xy += [8 + p * (w - 16) / (len(self.trace) - 1),
                    h - 11 - value / peak * (h - 20)]
-        self.canvas.create_polygon([8, h - 11] + xy + [w - 8, h - 11], fill="#514339", outline="")
-        self.canvas.create_line(xy, width=2, fill=ACCENT, joinstyle="round")
+        self.canvas.create_polygon([8, h - 11] + xy + [w - 8, h - 11], fill="#294354", outline="")
+        self.canvas.create_line(xy, width=2, fill=LIVE, joinstyle="round")
 
     def update_monitor(self, meta):
         self.resource_line(meta)
@@ -922,12 +962,20 @@ class Desktop:
             if self.monitor_job is not None:
                 self.trace, self.trace_key, self.monitor_job = [], None, None
                 self.paint_chart()
-            self.phase.configure(text="Idle", fg=ACCENT)
+            self.phase.configure(text="Idle", fg=MUTED)
             self.speed.configure(text="—")
             self.speed_head.configure(text="Processing FPS")
             self.progress["value"] = 0
             self.progress_label.configure(text="")
-            self.message.configure(text="Add videos to get started.")
+            if self.preview_pending:
+                hint = "Inspecting selected videos..."
+            elif not self.selected:
+                hint = "Add a video to begin."
+            elif self.go.instate(["disabled"]):
+                hint = "Review the settings and output rate above."
+            else:
+                hint = "Ready to render."
+            self.message.configure(text=hint)
             for s in self.small_stats.values():
                 s.configure(text="—")
             return
@@ -950,7 +998,7 @@ class Desktop:
         cancelling = meta["message"] == "Cancelling…"
         importing = state == "queued" and meta["message"] == "Receiving local video"
         self.phase.configure(text="Cancelling…" if cancelling else "Importing" if importing else STATUS[state],
-                             fg=GOOD if state == "done" else BAD if state in {"failed","cancelled"} or cancelling else ACCENT)
+                             fg=GOOD if state == "done" else BAD if state in {"failed","cancelled"} or cancelling else LIVE)
         values = (fps(meta["sourceFps"]), fps(meta["targetFps"]),
                   clock(meta["elapsed"]) if state != "queued" else "—",
                   clock(meta["eta"]) if state == "interpolating" else "—")
@@ -958,7 +1006,7 @@ class Desktop:
             child.configure(text=value)
         progress = meta["progress"] if isinstance(meta["progress"], (int, float)) else None
         self.progress["value"] = progress or 0
-        self.progress_label.configure(text=f"Job progress · {progress:.0f}%" if progress is not None
+        self.progress_label.configure(text=f"Estimated progress · {progress:.0f}%" if progress is not None
                                       and state not in TERMINAL else "")
         frames = f' · {meta["frames"]:,}/{meta["totalFrames"]:,} frames' if meta["totalFrames"] else ""
         detail = f'{meta["name"]} · {meta["message"]}{frames}'
@@ -1034,8 +1082,10 @@ class Desktop:
         else:
             self.cancel_import_button.pack_forget()
         self.queue_title.configure(text=f"Render queue ({len(jobs)})" if jobs else "Render queue")
-        if not jobs:
-            self.queue_empty.place(relx=.5, rely=.73, anchor="center")
+        if not visible:
+            empty = "No renders match this filter." if jobs else "Renders appear here when you start a job."
+            self.queue_empty.configure(text=empty)
+            self.queue_empty.place(relx=.5, rely=.68, anchor="center")
         else:
             self.queue_empty.place_forget()
         self.cancel_button.configure(state="normal" if picked and picked["status"] not in TERMINAL

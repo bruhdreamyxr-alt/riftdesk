@@ -9,6 +9,8 @@ RiftDesk needs 64-bit Windows, a Vulkan-capable GPU with working drivers, [Pytho
 
 ## Rendering
 
+**New render** holds your source, multiplier, and output FPS preview. **Render monitor** shows the active stage, progress, processing FPS, and cancellation. Use **Render queue** to find completed outputs or manage pending jobs. **Settings** holds the interpolation model, export preset, GPU, and audio options.
+
 - **Cancel active** (or **Esc**) stops the current render without selecting a queue row. Use the queue controls to cancel a selected item or cancel the whole queue.
 - Choose a clip, then switch **Multiplier** to preview the playback rate before rendering. Presets: **2×, 3×, 4×, 5×, 6×, 8×, 10×, 12×, 16×**. The preview rounds to three decimals; **Rate details** shows exact fractions. **Processing FPS** measures the interpolation stage, including original frames that pass through.
 - RIFE normally synthesizes frames on the GPU. FFmpeg uses CPU threads for video and image preparation. The thread budgets adapt to frame size and available RAM; this avoids excess buffering when memory is tight rather than trying to fill RAM. The desktop meter reports whole-system CPU and RAM usage, not GPU use or app-only memory.
