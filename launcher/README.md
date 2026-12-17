@@ -1,37 +1,40 @@
-# Build the RiftDesk Windows launcher
+# Windows x64 standalone build
 
-From the launcher source folder on Windows:
+The release asset is **RiftDesk.exe**. The Python and Tcl/Tk runtime, tools, models, sample, and application are inside the executable. It validates each file against a compiled SHA-256 manifest and prepares a per-user copy in `%LOCALAPPDATA%\RiftDesk\Builds\<build-id>`. Each build gets a separate directory. The launcher starts the bundled interpreter with an isolated module path. The optional PyTorch runtime has a separate import step for NVIDIA users.
 
-```bat
-"Build RiftDesk Launcher.cmd" "C:\Temp\RiftDesk.exe"
+## Rebuild
+
+Use Windows x64, CPython 3.14 with Tcl/Tk, and the .NET Framework 4.x C# compiler. No NuGet, PyInstaller, or system-wide installation is part of the distributed app. For a rebuilt version, start with the verified dependency folders from a previous standalone build. **Setup → App folder** opens the local build containing them. Copy the four folders into an empty staging directory.
+
+| Staged folder | Contents |
+|---|---|
+| `bin` | Static FFmpeg and ffprobe, native NCNN engines with matching DLLs, portable VapourSynth, models and plugins |
+| `models` | RIFE 4.6 and the 34 additional v4 variants |
+| `Practical-RIFE` | Practical-RIFE source and SHA-256 checked 4.26 checkpoint |
+| `licenses` | Dependency licenses, build information and model source manifests |
+
+Keep developer files, test output and credentials out of staging. The release builder packages only those folders and the application files named in the script. To stage exactly the approved dependency set from a previously downloaded EXE, use the included extraction script.
+
+```powershell
+py -3.14 -B launcher/stage_release.py C:\Downloads\RiftDesk.exe C:\Build\payload
+py -3.14 -B launcher/build_standalone.py C:\Build\payload C:\Build\dist\RiftDesk.exe
 ```
 
-Omit the output path to place the result beside the C# source. No NuGet packages
-or extra compiler downloads are used: the build uses the x64 Windows .NET
-Framework C# compiler at `%SystemRoot%\Microsoft.NET\Framework64\v4.0.30319\csc.exe`.
-The result is a Windows GUI-subsystem PE file, not a renamed script. RiftDesk
-itself still requires 64-bit Python 3.10+ with Tcl/Tk, plus the GPU and video
-tools documented in START-HERE.md.
+The inventory file emitted beside the EXE is for build verification. Users need only the EXE. When changing an upstream component, verify it independently and update the pinned dependency list before building.
 
-Copy the built EXE beside `RiftDesk.pyw`, not into a system folder. It finds a
-deliberate local `.venv` or an installed CPython via the official PythonCore
-registry/path, then launches `pythonw.exe` as a child, with no shell, console,
-browser, network request or automatic dependency installation. Ordinary
-arguments (for example, `--scratch`) are forwarded intact.
+## Offline acceptance
 
-## Verification
+Copy only the EXE into an empty test folder. Run the following with PowerShell and a usable Vulkan driver. Use a fresh output path for each test.
 
-- Run `RiftDesk.exe --launcher-self-test` with a Windows process runner that waits
-  for a GUI application. Exit 0 means the native Windows argument-round-trip
-  and path checks passed. This test does not start Python.
-- From a full app folder, `RiftDesk.exe --smoke-test` and `--smoke-ui` wait for the
-  Python child and report its exit status. Set any time limit in the caller's
-  test harness; normal app startup detaches.
-- A real Windows window launch and GPU job are separate from a launcher test.
+```powershell
+$env:PATH = "$env:SystemRoot\System32"
+$job = Start-Process -FilePath .\RiftDesk.exe -ArgumentList '--verify-bundle','C:\Build\fresh-test' -Wait -PassThru
+$job.ExitCode
+Get-Content C:\Build\fresh-test\checks.jsonl
+```
 
-## Release packaging
+This creates the native windows offscreen and runs a real short render on every bundled Vulkan model, VapourSynth RIFE and DAIN. Exit code 0 and `passed.txt` indicate success. The NVIDIA-only runtime needs separate hardware testing.
 
-The EXE or EXE-edition ZIP is a separate release asset. Never put the EXE into
-the hash-verified source-update ZIP consumed by previous installations.
-The existing updater accepts only source/docs, and preserves an already
-installed `RiftDesk.exe`. Use a source-only build to bridge older app versions.
+## Source updates
+
+The legacy update ZIP and manifest are for older folder installations. The GitHub Releases button in standalone builds opens the official release page. The app never asks for a GitHub token.

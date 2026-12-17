@@ -82,7 +82,8 @@ class RatesTests(DisplayTests):
         self.ready(self.source)
         assert not self.ui.current_jobs(), "Preview created a render job before Start"
         self.displayed(((self.source, ntsc),))
-        configured = tuple(int(re.sub(r"[^0-9]", "", str(item))) for item in self.ui.factorbox["values"])
+        configured = tuple(int(re.sub(r"[^0-9]", "", str(item))) for item in self.ui.factorbox["values"]
+                           if str(item) != "FPS")
         assert configured == FACTORS, configured
         for factor in configured:
             self.factor(factor)

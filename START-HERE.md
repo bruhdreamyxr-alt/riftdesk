@@ -1,39 +1,51 @@
 # RiftDesk Desktop · Windows
 
-1. **Open RiftDesk from the Windows Start menu**, or double-click **RiftDesk.exe** in its installed folder. No terminal or browser opens.
-2. For a fresh Windows download, extract the entire RiftDesk-Windows-EXE.zip, then open RiftDesk.exe from the extracted folder. Keep it beside RiftDesk.pyw; the EXE is not a standalone installer.
-3. If you see **Setup needed**, open **Setup** and click **Get RIFE 4.26**. It downloads about 12.4 MiB from the pinned upstream release, verifies the files, and places them in the app folder. No administrator access or system-wide install.
-4. Choose the included **Samples/RiftDesk Demo 12fps.mp4** or a clip of your own. Start with **RIFE 4.26 Vulkan**, **2×**, **Auto GPU**, and **Fast**. The demo should export at **24 fps**.
+1. Download [RiftDesk.exe](https://github.com/bruhdreamyxr-alt/riftdesk/releases/latest/download/RiftDesk.exe) for Windows x64. Double-click the EXE. First launch verifies and prepares a local app cache under %LOCALAPPDATA%/RiftDesk/Builds. Allow 1.5 GB for the cache plus space for videos.
+2. The EXE includes Python, Tcl/Tk, FFmpeg, ffprobe, 36 RIFE v4 Vulkan models, VapourSynth with IMWRI and RIFE, DAIN, and the Practical-RIFE 4.26 checkpoint. Use Vulkan with a compatible AMD, Intel or NVIDIA GPU and driver. Only the separate NVIDIA PyTorch backend needs the [optional CUDA runtime](CUDA-SETUP.md).
+3. Choose **Setup → Sample clip** or add a clip of your own. Start with **RIFE 4.26 Vulkan**, **2×**, **Auto GPU**, and **Lossless RGB**. Choose **Fast** for a smaller, more widely compatible file. The demo should export at **24 fps**.
 
-RiftDesk needs 64-bit Windows, a Vulkan-capable GPU with working drivers, [Python 3.10 or newer with Tcl/Tk](https://www.python.org/downloads/windows/), and [FFmpeg plus ffprobe](https://ffmpeg.org/download.html#build-windows). It uses the FFmpeg tools on your PATH or beside each other in `bin`. No Python packages are needed for Vulkan. The RIFE 4.26 Vulkan EXE and matching model live together in `bin\vulkan426`. Radeon users do **not** need CUDA or legacy 4.6.
+## Running a source checkout
+
+Start a source build with `py -B desktop.py`. These manual dependencies are for developers and legacy folder releases only. A source checkout needs 64-bit Windows, a Vulkan-capable GPU with working drivers, [Python 3.10 or newer with Tcl/Tk](https://www.python.org/downloads/windows/), and [FFmpeg plus ffprobe](https://ffmpeg.org/download.html#build-windows). It uses the FFmpeg tools on your PATH or beside each other in `bin`. No Python packages are needed for Vulkan. The RIFE 4.26 Vulkan EXE and matching model live together in `bin\vulkan426`. Radeon users do **not** need CUDA or legacy 4.6.
+
+## Rendering options
+
+- **Rate** offers multipliers and an **FPS** option. With any RIFE NCNN / Vulkan model, select FPS and type a rate such as 59.94, 60, 120 or 144. Enter up to three decimal places. The target must exceed every input rate and stay within 16× and 480 FPS. The engine renders the nearest whole frame count for the original duration. Custom rates can change the duration by up to half an output frame. Other backends retain the multiplier choices.
+- **Preview 3 s** works with one selected clip while the queue is idle. Choose a start point, then **Render preview**. The full-resolution result and source play silently side by side, scaled to fit the window. Pause and use the arrow keys to inspect individual frames. Close the viewer to remove the temporary files. Previewing does not add a job to the export queue.
+- **Protect hard cuts** is on by default. RiftDesk detects abrupt changes during decoding and holds the previous image up to the next shot. Check flashes and rapid edits in Preview. Turn protection off in Settings if a transition is misclassified.
+- **Lossless RGB** is the default desktop preset. It uses libx264rgb at CRF 0 with the ultrafast preset. It retains the exact rendered 8-bit RGB pixels, including odd dimensions. Files can be much larger and some devices cannot play RGB H.264. Use Fast, Balanced or High for conventional 4:2:0 MP4. Input conversion, generated motion, and audio conversion remain separate from lossless video encoding.
+- RIFE NCNN / Vulkan uses exact image matches for stills. At 2×, 4×, 8× and 16× it also reuses repeated frame pairs when this can remove at least 5% of input frames. The renderer keeps every output slot. Inference runs at the original resolution. On systems with enough memory and CPU workers, FFmpeg starts encoding while the GPU is working. Publication waits for final validation. During overlapping work, the encoder timer measures the time left after interpolation.
+- **Play latest** opens the most recent completed export when no queue row is selected.
 
 ## Rendering
 
 **New render** holds your source, multiplier, and output FPS preview. **Render monitor** shows the active stage, progress, processing FPS, and cancellation. Use **Render queue** to find completed outputs or manage pending jobs. **Settings** holds the interpolation model, export preset, GPU, and audio options.
 
 - **Cancel active** (or **Esc**) stops the current render without selecting a queue row. Use the queue controls to cancel a selected item or cancel the whole queue.
-- Choose a clip, then switch **Multiplier** to preview the playback rate before rendering. Presets: **2×, 3×, 4×, 5×, 6×, 8×, 10×, 12×, 16×**. The preview rounds to three decimals; **Rate details** shows exact fractions. **Processing FPS** measures the interpolation stage, including original frames that pass through.
+- Choose a clip, then switch **Rate** to preview the playback rate before rendering. Presets: **2×, 3×, 4×, 5×, 6×, 8×, 10×, 12×, 16×**. The preview rounds to three decimals; **Rate details** shows exact fractions. **Processing FPS** measures the interpolation stage, including original frames that pass through.
 - RIFE normally synthesizes frames on the GPU. FFmpeg uses CPU threads for video and image preparation. The thread budgets adapt to frame size and available RAM; this avoids excess buffering when memory is tight rather than trying to fill RAM. The desktop meter reports whole-system CPU and RAM usage, not GPU use or app-only memory.
-- **Fast** tries AMD AMF hardware encoding on Windows and falls back to software H.264 when needed. Above 120 FPS, Fast also uses software H.264. The other presets use software H.264. Export encoding is separate from AI interpolation.
+- **Fast** tries AMD AMF hardware encoding on Windows and falls back to software H.264 when needed. Above 120 FPS, Fast also uses software H.264. The other presets use software H.264. Lossless RGB needs FFmpeg with libx264rgb enabled. Export encoding is separate from AI interpolation.
 - Default exports: `%USERPROFILE%\Downloads\RiftDesk`. Pick another destination in the app. For a different temporary drive: `RiftDesk.exe --scratch "D:\RiftTemp" --output "D:\RiftExports"`.
 - Start with a short clip. Scratch PNGs can use much more space than the MP4. Inputs up to 2 GiB, output up to 60,000 frames or 480 FPS. Higher multipliers take longer and use more temporary space, but they do not slow the clip. Very high output rates may not play smoothly in every player. Variable rates are normalized to constant FPS. Use SDR; output is 8-bit without transparency. The first audio track can be kept; subtitles are not copied.
 
 ## Updating
 
-Open **Setup → Check for updates** in RiftDesk to check the pinned private GitHub repository. RiftDesk uses the account already signed in to **GitHub CLI**. Sign in with `gh auth login` in a terminal if you're not signed in; RiftDesk never asks you for a token. Download and install only after the app asks, then reopen RiftDesk. App files update separately from your launcher, exports, settings, and AI models. If you installed a copy before 0.4 and still use the old shortcut, use the Windows Start menu to open the EXE edition once it is installed.
+For the standalone app, choose **Setup → GitHub releases**, download the latest RiftDesk.exe and open it.
 
-## Manual Vulkan setup (if your network blocks partial downloads)
+For older folder installations, open **Setup → Check for updates** in RiftDesk to check the pinned private GitHub repository. RiftDesk uses the account already signed in to **GitHub CLI**. Sign in with `gh auth login` in a terminal if you're not signed in; RiftDesk never asks you for a token. Download and install only after the app asks, then reopen RiftDesk. App files update separately from your launcher, exports, settings, and AI models. If you installed a copy before 0.4 and still use the old shortcut, use the Windows Start menu to open the EXE edition once it is installed.
+
+## Manual Vulkan setup for source builds
 
 From [the same pinned GitHub release](https://github.com/TNTwise/rife-ncnn-vulkan/releases/tag/20250112), download `windows.zip` (789 MiB). In the extracted release, locate `rife-ncnn-vulkan.exe`, `vcomp140.dll`, and the complete `rife-v4.26` model folder. Put those files into `bin\vulkan426` next to one another, then use **Setup → Check again**. Don't substitute the older 4.6 executable.
 
-## Other engines (optional)
+## Other engines for source builds
 
 - For older **RIFE 4.6**, use [nihui's Windows release](https://github.com/nihui/rife-ncnn-vulkan/releases/tag/20221029). Its EXE and DLLs go in `bin`; its complete model directory goes in `models\rife-v4.6`. Do not mix versions.
 - On a supported **NVIDIA** GPU, [CUDA-SETUP.md](CUDA-SETUP.md) covers the optional Practical-RIFE setup. RiftDesk.exe prefers a local `.venv` if you deliberately created one.
 
 RIFE 4.26 Vulkan upstream: [TNTwise's release](https://github.com/TNTwise/rife-ncnn-vulkan/releases/tag/20250112). Model family: [Practical-RIFE](https://github.com/hzwer/Practical-RIFE).
 
-# Optional Windows interpolation backends
+## Optional Windows interpolation backends for source builds
 
 RiftDesk keeps the existing **RIFE NCNN / Vulkan** and CUDA options. There are
 two additional choices in the model selector. A missing dependency is listed

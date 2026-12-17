@@ -20,7 +20,7 @@ import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 
 from app import ALLOWED_EXT, CONTROL, MAX_ACTIVE, MAX_BYTES, ROOT, TERMINAL, App, clean_error
-from pipeline import probe
+from pipeline import probe, output_frames
 
 BG, PANEL, CARD, BORDER = "#111419", "#1a1f27", "#252c37", "#394552"
 TEXT, MUTED, ACCENT, INK = "#f0f5fb", "#b6c3d0", "#a4e9c4", "#152d24"
@@ -42,6 +42,7 @@ class ClipRate:
     frames: int
     vfr: bool = False
     hdr: bool = False
+    duration: float = 0.0
 
 
 def allowed_factors(tool_state, model):
@@ -193,6 +194,7 @@ class Desktop:
         self.stop_setup = threading.Event()
         self.closing = False
         self.selected = []
+        self.comparison = None
         self.preview_generation = 0
         self.preview_cancel = threading.Event()
         self.preview_pending = False
@@ -207,8 +209,10 @@ class Desktop:
         self.models = {}
         self.last_rows = None
         self.notice = tk.StringVar()
-        self.preset = tk.StringVar(value="Fast")
+        self.preset = tk.StringVar(value="Lossless RGB")
         self.factor = tk.StringVar(value="2×")
+        self.target = tk.StringVar(value="60")
+        self.protect_cuts = tk.BooleanVar(value=True)
         self.gpu = tk.StringVar(value="Auto")
         self.audio = tk.BooleanVar(value=True)
         self.model = tk.StringVar()
@@ -229,6 +233,7 @@ class Desktop:
         self.build()
         self.scan()
         self.factor.trace_add("write", lambda *_e: self.control_state())
+        self.target.trace_add("write", lambda *_e: self.control_state())
         root.bind("<FocusIn>", self.refresh_focus, add="+")
         self.tick()
 
@@ -333,12 +338,14 @@ class Desktop:
         self.pick.pack(side="left")
         self.rate_details_button = self.action(inputs, "Rate details...", self.preview_details)
         self.rate_details_button.pack(side="right")
+        self.compare = self.action(inputs, "Preview 3 s", self.open_comparison)
+        self.compare.pack(side="right", padx=(0, 6))
         self.clip_label = self.label(inputs, "Choose one or more videos", font=FONT, tone=MUTED,
                                      justify="left")
         self.clip_label.pack(side="left", fill="x", expand=True, padx=10)
         inputs.bind("<Configure>", lambda ev: self.clip_label.configure(
             wraplength=max(100, ev.width - self.pick.winfo_reqwidth() -
-                           self.rate_details_button.winfo_reqwidth() - 24)))
+                           self.rate_details_button.winfo_reqwidth() - self.compare.winfo_reqwidth() - 30)))
 
         ratecard = tk.Frame(render, bg=RATE_BG, highlightthickness=1, highlightbackground=RATE_LINE)
         ratecard.pack(fill="x", padx=12, pady=(0, 5))
@@ -346,10 +353,12 @@ class Desktop:
         self.go.pack(side="right", padx=(8, 8), pady=5)
         factor = tk.Frame(ratecard, bg=RATE_BG)
         factor.pack(side="right", padx=(8, 0))
-        self.label(factor, "Multiplier", strong_small, MUTED).pack(side="left", padx=(0, 6))
+        self.label(factor, "Rate", strong_small, MUTED).pack(side="left", padx=(0, 6))
         self.factorbox = ttk.Combobox(factor, textvariable=self.factor, values=("2x", "3x", "4x"),
                                       state="readonly", width=4)
         self.factorbox.pack(side="left", pady=4)
+        self.targetbox = ttk.Combobox(factor, textvariable=self.target, width=7,
+                                      values=("24", "30", "48", "50", "60", "90", "120", "144", "165", "240", "480"))
         rates = tk.Frame(ratecard, bg=RATE_BG)
         rates.pack(side="left", fill="x", expand=True, padx=(10, 3), pady=2)
         self.label(rates, "Source FPS", strong_small, MUTED).pack(side="left")
@@ -465,8 +474,8 @@ class Desktop:
             return
         w = self.advanced_window = tk.Toplevel(self.root)
         w.title("RiftDesk · Settings")
-        w.geometry("565x390")
-        w.minsize(520, 365)
+        w.geometry("580x475")
+        w.minsize(540, 445)
         w.configure(bg=PANEL, padx=18, pady=15)
         w.transient(self.root)
         w.bind("<Escape>", lambda _event: w.destroy())
@@ -474,7 +483,7 @@ class Desktop:
         self.label(w, "Changes apply to new renders.", ("Segoe UI", 9), MUTED).pack(anchor="w", pady=(0, 11))
         for name, var, values in (
             ("Interpolation model", self.model, tuple(self.models)),
-            ("Render preset", self.preset, ("Fast", "Balanced", "High")),
+            ("Render preset", self.preset, ("Fast", "Balanced", "High", "Lossless RGB")),
             ("GPU index", self.gpu, ("Auto",) + tuple(str(i) for i in range(16))),
         ):
             self.label(w, name, ("Segoe UI Semibold", 10)).pack(fill="x")
@@ -484,7 +493,9 @@ class Desktop:
             if var is self.model:
                 self.modelbox = select
         ttk.Checkbutton(w, text="Keep source audio", variable=self.audio).pack(anchor="w", pady=(0, 8))
-        hint = self.label(w, "Preset affects export speed and compression. CUDA Fast can also change inference precision.",
+        ttk.Checkbutton(w, text="Protect hard cuts from interpolation", variable=self.protect_cuts).pack(
+            anchor="w", pady=(0, 8))
+        hint = self.label(w, "Lossless RGB preserves rendered pixels but makes much larger files. CUDA Fast may reduce precision.",
                           ("Segoe UI", 9), MUTED, justify="left", wraplength=520)
         hint.pack(fill="x")
         w.bind("<Configure>", lambda ev: hint.configure(wraplength=max(180, ev.width - 38))
@@ -545,7 +556,7 @@ class Desktop:
                     info = probe(ffprobe, path, cancelled=cancelled.is_set)
                     results[path] = ClipRate(
                         Fraction(str(info["fps"])), int(info.get("estimated_frames", 0)),
-                        bool(info.get("vfr")), bool(info.get("hdr")))
+                        bool(info.get("vfr")), bool(info.get("hdr")), float(info.get("duration", 0)))
                 except InterruptedError:
                     return
                 except (OSError, RuntimeError, KeyError, ValueError, OverflowError, ZeroDivisionError) as exc:
@@ -559,11 +570,19 @@ class Desktop:
         factor = self.current_factor()
         records = [(p, self.preview_results.get(p)) for p in self.selected]
         sources = [r.source for _, r in records if isinstance(r, ClipRate)]
-        outputs = [v * factor for v in sources] if factor > 0 else []
+        custom = self.custom_fps()
+        outputs = ([custom] * len(sources) if custom else
+                   [v * factor for v in sources] if factor > 0 else [])
         cap = self.tool_state.get("maxOutputFps", 480)
         max_frames = self.tool_state.get("maxOutputFrames", 60000)
         error = next((f"{p.name[:38]}: {r}" for p, r in records if isinstance(r, str)), "")
-        if factor not in self.factors():
+        if custom is not None and self.models.get(self.model.get(), {}).get("id") not in self.app.vulkan_choices:
+            error = "Choose a multiplier for this model. Custom FPS uses RIFE NCNN / Vulkan."
+        elif custom is not None and not 1 <= custom <= cap:
+            error = f"Enter a target between 1 and {cap} FPS, with up to three decimal places."
+        elif custom and any(custom <= src or custom > 16 * src for src in sources):
+            error = "Target FPS must exceed every source rate and stay within 16× for each video."
+        elif custom is None and factor not in self.factors():
             error = "Choose a multiplier supported by the selected model."
         elif self.preview_note:
             error = self.preview_note
@@ -582,10 +601,13 @@ class Desktop:
                 r.vfr for _, r in records if isinstance(r, ClipRate)) else
                 f"{len(sources)} clips · MP4 · {self.preset.get()}" if len(sources) > 1 else
                 f"MP4 · {self.preset.get()} preset")
-            if any(r.frames >= 1 and r.frames * factor > max_frames for _, r in records if isinstance(r, ClipRate)):
+            if self.preset.get() == "Lossless RGB":
+                note += " · Large files, requires RGB H.264 playback"
+            if any(r.frames and output_frames(r.frames, r.source, custom or r.source * factor) > max_frames
+                   for _, r in records if isinstance(r, ClipRate)):
                 note = f"May exceed {max_frames:,} frames. Split long clips or reduce the multiplier."
         else:
-            note = "Add a clip to preview its output frame rate."
+            note = "Add a clip, then choose a multiplier or select FPS to enter a target rate."
         return sources, outputs, note, bool(error)
 
     def update_rates(self):
@@ -641,7 +663,8 @@ class Desktop:
         if not window or not window.winfo_exists():
             return
         factor = self.current_factor()
-        key = (factor, tuple(self.selected), tuple(self.preview_results.items()))
+        custom = self.custom_fps()
+        key = (factor, custom, tuple(self.selected), tuple(self.preview_results.items()))
         if getattr(self, "detail_preview_key", None) == key:
             return
         self.detail_preview_key = key
@@ -653,10 +676,11 @@ class Desktop:
             result = self.preview_results.get(path)
             iid = str(i)
             if isinstance(result, ClipRate):
-                target = result.source * factor
+                target = custom if custom is not None else result.source * factor
+                frames = output_frames(result.frames, result.source, target)
                 tree.insert("", "end", iid=iid, values=(path.name, str(result.source),
-                            str(target), f"≈ {result.frames * factor:,}" if result.frames else "—"),
-                            tags=("rate-error",) if result.hdr or target > cap else ())
+                            str(target), f"≈ {frames:,}" if result.frames else "—"),
+                            tags=("rate-error",) if result.hdr or not result.source < target <= min(cap, 16 * result.source) else ())
             else:
                 tree.insert("", "end", iid=iid, values=(path.name, "Unavailable" if result else "Pending", "—", "—"),
                             tags=("rate-error",) if result else ())
@@ -674,7 +698,8 @@ class Desktop:
         result = self.preview_results.get(self.selected[int(pick[0])])
         if isinstance(result, ClipRate):
             factor = self.current_factor()
-            caption = f"{float(result.source):.3f} → {float(result.source * factor):.3f} FPS"
+            target = self.custom_fps() or result.source * factor
+            caption = f"{float(result.source):.3f} → {float(target):.3f} FPS"
             if result.vfr:
                 caption += " · normalized source rate"
             if result.hdr:
@@ -715,23 +740,37 @@ class Desktop:
         missing = not self.tool_state.get("ffmpeg") or not model.get("available")
         self.ready_label.configure(text="Setup needed" if missing else "Tools found",
                                    fg=WARN if missing else GOOD)
-        self.engine_summary.configure(text=f"{model.get('label', 'No model')}  ·  {self.preset.get()}")
+        cut_status = "Cuts protected" if self.protect_cuts.get() else "Cut protection off"
+        self.engine_summary.configure(text=f"{model.get('label', 'No model')}  ·  {cut_status}  ·  {self.preset.get()}")
         factors = self.factors()
         if self.current_factor_values != factors:
             self.current_factor_values = factors
-            self.factorbox.configure(values=tuple(f"{x}×" for x in factors))
-            if self.current_factor() not in factors:
+            self.factorbox.configure(values=tuple(f"{x}×" for x in factors) + ("FPS",))
+            if self.current_factor() not in factors and self.factor.get() != "FPS":
                 self.factor.set(f"{factors[0]}×")
+        if self.factor.get() == "FPS":
+            if not self.targetbox.winfo_manager():
+                self.targetbox.pack(side="left", padx=(6, 0))
+        elif self.targetbox.winfo_manager():
+            self.targetbox.pack_forget()
         invalid = self.update_rates()
         importing = self.is_importing()
         self.go.configure(state="disabled" if missing or importing or self.preview_pending or invalid
-                          or self.setup_worker or self.closing or not self.selected else "normal",
+                          or self.setup_worker or self.comparison or self.closing or not self.selected else "normal",
                           text="Importing…" if importing else "Inspecting…" if self.preview_pending else
                           f"Queue {len(self.selected)} renders" if len(self.selected) > 1 else "Start render")
         self.pick.configure(state="disabled" if importing or self.closing else "normal")
         with self.app.lock:
             working = any(j.status not in TERMINAL for j in self.app.jobs.values())
         self.dest.configure(state="disabled" if importing or working or self.closing else "normal")
+        self.compare.configure(state="disabled" if working or len(self.selected) != 1
+                               or self.go.instate(["disabled"]) else "normal")
+
+    def open_comparison(self):
+        self.control_state()
+        if not self.compare.instate(["disabled"]):
+            self.comparison = Comparison(self)
+            self.control_state()
 
     def pick_clips(self):
         if self.closing or self.is_importing():
@@ -761,6 +800,21 @@ class Desktop:
         except (OSError, ValueError) as exc:
             messagebox.showerror("Save folder", clean_error(exc), parent=self.root)
 
+    def custom_fps(self):
+        if self.factor.get() != "FPS":
+            return None
+        raw = self.target.get().strip()
+        whole, dot, decimal = raw.partition(".")
+        if (not whole.isdigit() or not raw.isascii() or len(whole) > 3 or
+                (dot and (not decimal.isdigit() or len(decimal) > 3))):
+            return Fraction(0)
+        return Fraction(raw)
+
+    def render_options(self):
+        return (self.models[self.model.get()]["id"], self.current_factor() or 2,
+                self.preset.get().lower(), None if self.gpu.get() == "Auto" else int(self.gpu.get()),
+                self.audio.get(), self.custom_fps(), self.protect_cuts.get())
+
     def submit(self):
         self.control_state()
         if self.go.instate(["disabled"]):
@@ -779,9 +833,7 @@ class Desktop:
         if selected_backend.get("gpuOnly") and self.gpu.get() == "-1":
             self.gpu.set("Auto")
             self.notice.set("This backend uses a Vulkan GPU; switched the GPU setting to Auto.")
-        args = (selected_backend["id"], self.current_factor(),
-                self.preset.get().lower(), None if self.gpu.get() == "Auto" else int(self.gpu.get()),
-                self.audio.get())
+        args = self.render_options()
         self.follow = True
         self.filter.set("All jobs")
         self.stop_import.clear()
@@ -799,7 +851,8 @@ class Desktop:
                 continue
             job = None
             try:
-                job = worker_app.register(path.name, *options, length)
+                job = worker_app.register(path.name, *options[:5], length)
+                job.target_fps, job.protect_cuts = options[5:]
                 with worker_app.lock:
                     self.import_job = job
                 def advance(percent):
@@ -924,6 +977,9 @@ class Desktop:
 
     def open_result(self):
         j = self.selected_job()
+        if j is None and self.filter.get() in {"All jobs", "Completed"}:
+            with self.app.lock:
+                j = next((job for job in reversed(self.app.jobs.values()) if job.status == "done"), None)
         if j and j.status == "failed":
             messagebox.showerror("Render failed", j.message or "The job could not finish.", parent=self.root)
         elif j and j.status == "done" and j.output:
@@ -1030,7 +1086,8 @@ class Desktop:
             if key and threads.get(key + "Read") and threads.get(key + "Write"):
                 summary.append(f"FFmpeg threads: {threads[key + 'Read']} read / {threads[key + 'Write']} write")
             elif stage == "interpolating":
-                summary.append("GPU inference · CPU prepares and writes frames")
+                summary.append("Interpolation + MP4 encoding" if meta.get("overlap")
+                               else "GPU inference · CPU prepares and writes frames")
         self.resources.configure(text="  ·  ".join(summary) or "GPU inference · CPU preparation and export")
 
     def refresh(self):
@@ -1091,8 +1148,13 @@ class Desktop:
         self.cancel_button.configure(state="normal" if picked and picked["status"] not in TERMINAL
                                      and picked["message"] != "Cancelling…" else "disabled")
         failed = bool(picked and picked["status"] == "failed")
-        self.result_button.configure(state="normal" if picked and picked["status"] in {"done","failed"} else "disabled",
-                                     text="View error" if failed else "Open video")
+        latest = not picked and any(j["status"] == "done" for j in visible)
+        can_open = latest or (picked and picked["status"] in {"done", "failed"})
+        self.result_button.configure(state="normal" if can_open else "disabled",
+                                     text="View error" if failed else "Play latest" if latest else "Open video")
+        if self.notice.get().startswith("Queue · "):
+            remaining = sum(j["status"] not in TERMINAL for j in jobs)
+            self.notice.set(f"Queue · {remaining} remaining" if remaining else "")
 
     def tick(self):
         while True:
@@ -1122,8 +1184,11 @@ class Desktop:
                 if self.stop_import.is_set():
                     self.notice.set("File import stopped.")
                 elif queued:
-                    self.notice.set(f"{queued} render{'s' if queued != 1 else ''} queued.")
+                    self.notice.set(f"Queue · {queued} remaining")
             elif kind == "shutdown":
+                if self.comparison:
+                    self.events.put(("shutdown", None))
+                    break
                 self.root.destroy()
                 return
             elif kind == "download":
@@ -1197,15 +1262,19 @@ class Desktop:
             return
         window = self.setup_window = tk.Toplevel(self.root)
         window.title("RiftDesk · Tools and setup")
-        window.geometry("640x410")
+        window.geometry("665x475")
         window.minsize(565, 320)
         window.configure(bg=PANEL, padx=18, pady=13)
         window.transient(self.root)
         self.label(window, "Tools and setup", ("Segoe UI Semibold", 17)).pack(anchor="w", pady=(0, 6))
         self.setup_list = tk.Frame(window, bg=PANEL)
         self.setup_list.pack(fill="x", pady=(3, 8))
-        self.label(window, "Radeon: choose RIFE 4.26 Vulkan. CUDA is NVIDIA-only.\n"
-                   "Check again after placing tools in the folders listed in START-HERE.md.",
+        standalone = (ROOT / "standalone.json").is_file()
+        status = ("Choose a model in Settings. Vulkan works on compatible AMD, Intel and NVIDIA GPUs.\n"
+                  "The optional PyTorch backend needs NVIDIA CUDA." if standalone else
+                  "Radeon: choose RIFE 4.26 Vulkan. CUDA is NVIDIA-only.\n"
+                  "Check again after placing tools in the folders listed in START-HERE.md.")
+        self.label(window, status,
                    tone=MUTED, justify="left").pack(fill="x", pady=(0, 12))
         button_bar = tk.Frame(window, bg=PANEL)
         button_bar.pack(fill="x")
@@ -1213,17 +1282,64 @@ class Desktop:
         self.recheck.pack(side="left")
         self.action(button_bar, "App folder", lambda: open_path(ROOT)).pack(side="left", padx=8)
         self.install_button = self.action(button_bar, "Get RIFE 4.26", self.get_vulkan, True)
-        self.install_button.pack(side="left")
+        if not standalone:
+            self.install_button.pack(side="left")
+        else:
+            self.action(button_bar, "Sample clip", lambda: self.use_demo(window)).pack(side="left")
         self.stop_install = self.action(button_bar, "Cancel download", self.stop_setup.set)
-        self.stop_install.pack(side="left", padx=8)
+        if not standalone:
+            self.stop_install.pack(side="left", padx=8)
         self.action(button_bar, "Close", window.destroy).pack(side="right")
         update_bar = tk.Frame(window, bg=PANEL)
         update_bar.pack(fill="x", pady=(8, 0))
         self.update_button = self.action(update_bar, "Check for updates", lambda: self.launch_update("check"))
+        if standalone:
+            self.update_button.configure(text="GitHub releases", command=lambda: os.startfile(
+                "https://github.com/bruhdreamyxr-alt/riftdesk/releases/latest"))
         self.update_button.pack(side="left")
+        if standalone:
+            self.action(update_bar, "Import CUDA ZIP…", self.import_cuda).pack(side="left", padx=7)
+            self.stop_install.pack(in_=button_bar, side="left", padx=6)
+            self.stop_install.configure(text="Cancel")
         self.setup_note = self.label(window, tone=MUTED, font=("Segoe UI", 9), wraplength=550, justify="left")
         self.setup_note.pack(fill="x", pady=(9, 0))
         self.setup_contents()
+
+    def import_cuda(self):
+        if self.setup_worker or self.comparison or self.closing:
+            return
+        with self.app.lock:
+            if self.is_importing() or any(j.status not in TERMINAL for j in self.app.jobs.values()):
+                self.setup_note.configure(text="Wait for current jobs to finish before importing CUDA.")
+                return
+        from latest import portable_install, CUDA_RELEASE
+        path = filedialog.askopenfilename(parent=self.setup_window,
+            title="Choose the optional NVIDIA runtime from the 0.7.1 release",
+            initialfile=CUDA_RELEASE, filetypes=[("RiftDesk NVIDIA runtime", "*.zip")])
+        if not path:
+            return
+        self.stop_setup.clear()
+        self.installing = True
+        def install():
+            try:
+                def progress(n, total):
+                    self.events.put(("download", f"Importing NVIDIA runtime · {n / total:.0%}"))
+                portable_install(path, progress, self.stop_setup.is_set)
+                self.events.put(("scan", (True, App(self.args), False)))
+                self.events.put(("download", "CUDA runtime imported. NVIDIA hardware and driver required."))
+            except InterruptedError:
+                self.events.put(("scan", (False, "CUDA import cancelled.", False)))
+            except Exception as exc:
+                self.events.put(("scan", (False, clean_error(exc), False)))
+        self.setup_worker = threading.Thread(target=install, daemon=True, name="RiftDesk CUDA import")
+        self.notice.set("Verifying NVIDIA archive…")
+        self.control_state()
+        self.setup_contents()
+        self.setup_worker.start()
+
+    def use_demo(self, window):
+        self.set_input_files([ROOT / "Samples" / "RiftDesk Demo 12fps.mp4"])
+        window.destroy()
 
     def setup_contents(self):
         if not getattr(self, "setup_window", None) or not self.setup_window.winfo_exists():
@@ -1231,12 +1347,17 @@ class Desktop:
         for child in self.setup_list.winfo_children():
             child.destroy()
         tools = [("FFmpeg + ffprobe", self.tool_state["ffmpeg"])]
-        tools.extend((f'{m["label"]} · {m["backend"]}', m["available"]) for m in self.tool_state["models"])
+        variants = [m for m in self.tool_state["models"] if m["id"].startswith("rife-v4")]
+        if variants:
+            tools.append((f"{len(variants)} additional RIFE Vulkan models · Settings", True))
+        tools.extend((f'{m["label"]} · {m["backend"]}', m["available"])
+                     for m in self.tool_state["models"] if m not in variants)
         for label, available in tools:
             row = tk.Frame(self.setup_list, bg=CARD, padx=8, pady=4)
             row.pack(fill="x", pady=2)
             self.label(row, label).pack(side="left")
-            self.label(row, "Found" if available else "Not installed", tone=GOOD if available else WARN).pack(side="right")
+            state = "Found" if available else "Optional · NVIDIA" if "CUDA" in label else "Not installed"
+            self.label(row, state, tone=GOOD if available else MUTED if "CUDA" in label else WARN).pack(side="right")
         self.recheck.configure(state="disabled" if self.setup_worker else "normal")
         self.install_button.configure(state="disabled" if self.setup_worker or not find_spec("rife_dependency")
                                       or any(m["id"] == "v426" and m["available"] for m in self.tool_state["models"])
@@ -1246,7 +1367,7 @@ class Desktop:
         self.setup_note.configure(text=self.notice.get())
 
     def rescan(self):
-        if self.setup_worker or self.closing:
+        if self.setup_worker or self.comparison or self.closing:
             return
         with self.app.lock:
             busy = self.is_importing() or any(j.status not in TERMINAL for j in self.app.jobs.values())
@@ -1265,7 +1386,7 @@ class Desktop:
         self.setup_contents()
 
     def get_vulkan(self):
-        if self.setup_worker or self.closing:
+        if self.setup_worker or self.comparison or self.closing:
             return
         with self.app.lock:
             busy = self.is_importing() or any(j.status not in TERMINAL for j in self.app.jobs.values())
@@ -1304,7 +1425,7 @@ class Desktop:
         self.setup_contents()
 
     def launch_update(self, phase, payload=None):
-        if self.setup_worker or self.closing:
+        if self.setup_worker or self.comparison or self.closing:
             return
         if not find_spec("updates"):
             self.notice.set("This RiftDesk build does not include the update helper.")
@@ -1354,11 +1475,14 @@ class Desktop:
             return
         app = self.app
         with app.lock:
-            busy = any(j.status not in TERMINAL for j in app.jobs.values()) or self.is_importing() or self.installing
+            busy = (any(j.status not in TERMINAL for j in app.jobs.values()) or self.is_importing()
+                    or self.installing or (self.comparison and self.comparison.worker))
         if busy and not messagebox.askyesno("Exit RiftDesk?", "Cancel active work and close?",
                                             parent=self.root, icon="warning"):
             return
         self.closing = True
+        if self.comparison:
+            self.comparison.close()
         self.stop_import.set()
         self.stop_setup.set()
         self.preview_cancel.set()
@@ -1376,6 +1500,262 @@ class Desktop:
             app.shutdown()
             self.events.put(("shutdown", None))
         threading.Thread(target=finish, daemon=True, name="RiftDesk shutdown").start()
+
+
+def _comparison_frames(app, job, folder, stopped):
+    """Decode small display copies only after the real render has completed."""
+    from pipeline import _PIXELS, _VIDEO_INPUT, _run
+    info = probe(app.ffprobe, job.input, cancelled=stopped)
+    # Display every output frame on demand. Both views are fitted to identical
+    # bounds, taking anamorphic pixels and FFmpeg autorotation into account.
+    ratio = info["width"] * float(Fraction(info["sar"])) / info["height"]
+    width = max(1, min(400, round(225 * ratio)))
+    height = max(1, min(225, round(400 / ratio)))
+    scale = f"scale={width}:{height}:flags=bicubic,format=rgb24"
+    filters = ["setpts=PTS-STARTPTS"]
+    if info["interlaced"]:
+        filters.append("bwdif=mode=send_frame:parity=auto:deint=all")
+    filters.extend([f"fps=fps={job.sourceRate}:start_time=0:round=near", scale])
+    source, target = Fraction(job.sourceRate), Fraction(job.targetRate)
+    # Never retain more source frames than playback could reference.
+    needed = int((job.frames - 1) * source / target) + 1
+    seek = job.preview_start + info["video_offset"]
+    counts = []
+    for path, stream, start, vf, count, name in (
+            (job.input, info["video_index"], seek, ",".join(filters), needed, "source"),
+            (job.output, 0, None, scale, job.frames, "render")):
+        args = ["-filter_threads", "2", *_VIDEO_INPUT, "-max_pixels", str(_PIXELS),
+                "-threads", "2", *(["-ss", f"{start:.9f}"] if start is not None else []),
+                "-i", str(path), "-map", f"0:{stream}", "-an", "-sn", "-dn",
+                "-vf", vf, "-fps_mode", "passthrough", "-frames:v", str(count),
+                "-threads:v", "1", "-f", "rawvideo", name + ".rgb"]
+        n = _run(app.ffmpeg, args, count, lambda _: None, stopped, folder, "preparing preview")
+        if (n < 1 or (name == "render" and n != job.frames)
+                or (folder / (name + ".rgb")).stat().st_size != n * width * height * 3):
+            raise ValueError("Incomplete preview. Try a different section.")
+        counts.append(n)
+    return width, height, source, target, *counts
+
+
+class Comparison:
+    """Modal preview. One background render, no entries in the user's queue."""
+
+    def __init__(self, owner):
+        self.owner = owner
+        self.path = owner.selected[0]
+        self.options = owner.render_options()
+        clip = owner.preview_results[self.path]
+        self.worker = self.cache = self.job = self.timer = None
+        self.files = []
+        self.stopped = threading.Event()
+        self.closing = False
+        w = self.window = tk.Toplevel(owner.root)
+        w.title("RiftDesk · Compare motion")
+        w.transient(owner.root)
+        w.configure(bg=PANEL, padx=16, pady=12)
+        w.resizable(False, False)
+        w.protocol("WM_DELETE_WINDOW", self.close)
+        w.bind("<Escape>", lambda e: self.close())
+        w.bind("<Left>", lambda e: self.step(-1))
+        w.bind("<Right>", lambda e: self.step(1))
+        owner.label(w, "Compare motion", ("Segoe UI Semibold", 16)).pack(anchor="w")
+        owner.label(w, self.path.name[:65] + "  ·  " + owner.preset.get() + "  ·  Silent preview",
+                    tone=MUTED).pack(anchor="w", pady=(2, 10))
+        top = tk.Frame(w, bg=PANEL)
+        top.pack(fill="x")
+        self.start_label = owner.label(top, "Start  0.00 s", font=MONO, width=18)
+        self.start_label.pack(side="left")
+        self.render = owner.action(top, "Render preview", self.start, True)
+        self.render.pack(side="right")
+        self.limit = max(0., clip.duration - 3)
+        self.seek = ttk.Scale(top, from_=0, to=max(.01, self.limit),
+                              command=lambda x: self.start_label.configure(text=f"Start  {float(x):.2f} s"))
+        self.seek.pack(side="left", fill="x", expand=True, padx=(0, 12))
+        self.seek.configure(state="normal" if self.limit else "disabled")
+        self.views = []
+        self.headings = []
+        pair = tk.Frame(w, bg=PANEL)
+        pair.pack(pady=(12, 8))
+        for title, color in (("Source", TEXT), ("Interpolated", ACCENT)):
+            panel = tk.Frame(pair, bg=PANEL)
+            panel.pack(side="left", padx=3)
+            heading = owner.label(panel, title, ("Segoe UI Semibold", 11), color)
+            heading.pack(anchor="w", pady=(0, 5))
+            view = tk.Canvas(panel, bg=BG, width=400, height=225, highlightthickness=0)
+            view.pack()
+            self.views.append(view)
+            self.headings.append(heading)
+        self.note = owner.label(w, "Choose a start point to render up to 3 seconds at full resolution.",
+                                tone=MUTED, wraplength=795, justify="left")
+        self.note.pack(fill="x", pady=(2, 7))
+        controls = tk.Frame(w, bg=PANEL)
+        controls.pack(fill="x")
+        self.play = owner.action(controls, "Play loop", self.toggle)
+        self.buttons = [self.play, owner.action(controls, "Previous", lambda: self.step(-1)),
+                        owner.action(controls, "Next", lambda: self.step(1))]
+        for button in self.buttons:
+            button.configure(state="disabled")
+            button.pack(side="left", padx=(0, 7))
+        self.exit = owner.action(controls, "Close", self.close)
+        self.exit.pack(side="right")
+        self.position = owner.label(controls, "", tone=LIVE)
+        self.position.pack(side="left", padx=6)
+        w.grab_set()
+        w.focus_set()
+
+    def start(self):
+        if self.worker or self.closing:
+            return
+        self.release()
+        self.offset = float(self.seek.get())
+        self.seek.configure(state="disabled")
+        self.render.configure(state="disabled")
+        self.exit.configure(text="Cancel")
+        self.note.configure(text="Preparing preview…", fg=MUTED)
+        self.error = self.job = None
+        args = argparse.Namespace(**vars(self.owner.args))
+        self.worker = threading.Thread(target=self.run, args=(args,), daemon=True,
+                                       name="RiftDesk comparison")
+        self.worker.start()
+        self.window.after(100, self.poll)
+
+    def run(self, args):
+        try:
+            video_size(self.path)
+            self.cache = tempfile.TemporaryDirectory(dir=args.scratch, prefix="rift-preview-")
+            args.output = Path(self.cache.name)
+            preview = App(args)
+            try:
+                job = preview.register(self.path.name, *self.options[:5], 0)
+                job.input, job.audio = self.path, False
+                job.preview_start = self.offset
+                job.target_fps, job.protect_cuts = self.options[5:]
+                job.cancel = self.stopped
+                self.job = job
+                preview.perform(job)
+                if job.status != "done":
+                    raise ValueError(job.message)
+                self.data = _comparison_frames(preview, job, args.output, self.stopped.is_set)
+            finally:
+                preview.shutdown()
+        except Exception as exc:
+            self.error = clean_error(exc)
+
+    def poll(self):
+        if self.worker.is_alive():
+            if self.job and not self.closing:
+                label = "Preparing playback" if self.job.status == "done" else self.job.message
+                self.note.configure(text=f"{label}  ·  {self.job.progress or 0:.0f}%")
+            self.window.after(100, self.poll)
+            return
+        self.worker = None
+        if self.closing:
+            self.close()
+            return
+        self.seek.configure(state="normal" if self.limit else "disabled")
+        self.render.configure(state="normal")
+        self.exit.configure(text="Close")
+        if not self.error:
+            self.width, self.height, self.source, self.target, self.n_source, self.count = self.data
+            try:
+                for name, rate, title, heading in zip(("source", "render"), (self.source, self.target),
+                                                       ("Source", "Interpolated"), self.headings):
+                    self.files.append((Path(self.cache.name) / (name + ".rgb")).open("rb"))
+                    heading.configure(text=f"{title}  ·  {fps(float(rate))} FPS")
+            except OSError as exc:
+                self.error = clean_error(exc)
+        if self.error:
+            self.release()
+            self.note.configure(text=self.error, fg=BAD)
+            return
+        self.note.configure(text="Scaled for display. Use ← and → to inspect every output frame.", fg=MUTED)
+        for button in self.buttons:
+            button.configure(state="normal")
+        self.index = -1
+        self.show(0)
+        self.toggle()
+
+    def show(self, index):
+        if index == self.index:
+            return
+        previous = self.index
+        self.index = index
+        left = min(self.n_source - 1, int(index * self.source / self.target))
+        size = self.width * self.height * 3
+        header = f"P6\n{self.width} {self.height}\n255\n".encode("ascii")
+        try:
+            for handle, n, view in zip(self.files, (left, index), self.views):
+                # Source frames are held across multiple output samples.
+                if view is self.views[0] and previous >= 0 and int(previous * self.source / self.target) == left:
+                    continue
+                handle.seek(n * size)
+                view.image = tk.PhotoImage(master=view, data=header + handle.read(size), format="PPM")
+                view.delete("all")
+                view.create_image(200, 112, image=view.image)
+        except (OSError, tk.TclError):
+            self.release()
+            self.note.configure(text="Preview is no longer readable. Render it again.", fg=BAD)
+            return
+        instant = self.offset + index / float(self.target)
+        self.position.configure(text=f"{instant:.3f} s   ·   Frame {index + 1} / {self.count}")
+
+    def pause(self):
+        if self.timer is not None:
+            self.window.after_cancel(self.timer)
+            self.timer = None
+        self.play.configure(text="Play loop")
+
+    def toggle(self):
+        if not self.files:
+            return
+        if self.timer is not None:
+            self.pause()
+            return
+        self.play.configure(text="Pause")
+        self.epoch = time.monotonic() - self.index / float(self.target)
+        self.animate()
+
+    def animate(self):
+        # Derive position from elapsed time so a slow UI never causes drift.
+        self.timer = None
+        self.show(int((time.monotonic() - self.epoch) * float(self.target)) % self.count)
+        if self.files:
+            self.timer = self.window.after(15, self.animate)
+
+    def step(self, delta):
+        if self.files:
+            self.pause()
+            self.show((self.index + delta) % self.count)
+            return "break"
+
+    def release(self):
+        self.pause()
+        for handle in self.files:
+            handle.close()
+        self.files.clear()
+        for view in self.views:
+            view.delete("all")
+            view.image = None
+        self.position.configure(text="")
+        for button in self.buttons:
+            button.configure(state="disabled")
+        if self.cache:
+            with suppress(OSError):
+                self.cache.cleanup()
+            self.cache = None
+
+    def close(self):
+        self.closing = True
+        self.stopped.set()
+        if self.worker:
+            self.note.configure(text="Stopping preview…")
+            self.exit.configure(state="disabled")
+            return
+        self.release()
+        self.window.destroy()
+        self.owner.comparison = None
+        self.owner.control_state()
+
 
 
 def self_test():

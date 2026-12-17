@@ -22,9 +22,11 @@ try:
 except Exception as exc:
     if sys.platform == "win32":
         from ctypes import windll
-        windll.user32.MessageBoxW(None, f"RiftDesk couldn't start.\n\n{exc}\n\n"
-                                   "Try Start RiftDesk.cmd for the error details.",
-                                   "RiftDesk", 0x10)
+        help_text = ("Reopen RiftDesk.exe to verify the cached files." if (root / "standalone.json").is_file()
+                     else "Try Start RiftDesk.cmd for the error details.")
+        if not any(arg.startswith("--smoke-") for arg in sys.argv[1:]):
+            windll.user32.MessageBoxW(None, f"RiftDesk couldn't start.\n\n{exc}\n\n{help_text}",
+                                       "RiftDesk", 0x10)
     if sys.stderr is not None:
         import traceback
         traceback.print_exc()

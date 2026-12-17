@@ -6,16 +6,19 @@ source duration. Each verbose 'done' follows a successful image write.
 """
 from __future__ import annotations
 
-from collections import deque
+from collections import Counter, deque
 from contextlib import suppress
 from collections.abc import Callable
+from hashlib import sha256
 import math
 import os
 from pathlib import Path
 import re
+import shutil
 import stat
 import struct
 import subprocess
+import tempfile
 import threading
 import time
 
@@ -62,7 +65,10 @@ def vulkan_threads(
         return "1:1:1"
     if gpu == -1:
         return f"1:{min(cpus - 1, 4 if memory_for_two and pixels <= 1920 * 1080 else 2)}:1"
-    if cpus >= 6 and memory_for_two and pixels <= 1920 * 1080:
+    # Small frames need less working memory. Keep two Vulkan tasks in
+    # flight on iGPUs even when free system RAM is between 2 and 4 GiB.
+    small_frames = available_bytes is not None and pixels <= 1280 * 720
+    if cpus >= 6 and (memory_for_two or small_frames) and pixels <= 1920 * 1080:
         return "2:2:2"
     return "1:1:2"
 
@@ -106,7 +112,7 @@ def _check_cancel(cancelled: Callable[[], bool]) -> None:
         raise InterruptedError("Interpolation cancelled.")
 
 
-def _sequence(directory: Path, count: int, cancelled, *, dimensions=None) -> tuple[int, int]:
+def _sequence(directory: Path, count: int, cancelled, *, dimensions=None, sizes=None) -> tuple[int, int]:
     """Require exact names, no links or sidecars: the backend enumerates the whole folder."""
     total = 0
     with os.scandir(directory) as entries:
@@ -119,6 +125,8 @@ def _sequence(directory: Path, count: int, cancelled, *, dimensions=None) -> tup
                     or not 45 <= info.st_size <= _MAX_BYTES):
                 raise ValueError("The frame sequence contains an unexpected, invalid or incomplete file.")
             total += 1
+            if sizes is not None:
+                sizes[int(m[1]) - 1] = info.st_size
             if dimensions is not None and _frame_header(Path(item.path)) != dimensions:
                 raise ValueError("RIFE returned a different frame size. Check the model and video.")
     if total != count:
@@ -141,6 +149,13 @@ class _Meter:
             if not self._seen[idx]:
                 self._seen[idx] = 1
                 self.count += 1
+
+    def contiguous(self, prefix):
+        """Verbose completions can arrive out of order with concurrent inference."""
+        with self._lock:
+            while prefix + 1 < len(self._seen) and self._seen[prefix + 1]:
+                prefix += 1
+        return prefix
 
     def consume(self, pipe) -> None:
         """A drain thread prevents verbose output from blocking GPU work."""
@@ -195,14 +210,129 @@ def _stop(proc: subprocess.Popen) -> None:
             proc.wait(timeout=5)
 
 
+def _png(directory, index):
+    return directory / f"{index + 1:08d}.png"
+
+
+def _reuse_plan(source, sizes, cuts, target, cancelled):
+    """Build a shorter sequence containing each needed ordered pair once.
+
+    IDs are zero-based source indices. A None slot holds its original image,
+    otherwise the slot points to an interval in the packed input. An unused
+    bridge may be needed where one pair's end isn't the next pair's start.
+    """
+    count = len(sizes)
+    if target == count:  # a short clip can round to its source count
+        return [], [None] * count
+    counts = Counter(sizes)
+    if len(counts) == count and not cuts:
+        return None
+    identities = {}
+    ids = []
+    for i, size in enumerate(sizes):
+        if counts[size] == 1:
+            ids.append(i)
+            continue
+        _check_cancel(cancelled)
+        # Compare complete lossless PNGs. Never use perceptual similarity,
+        # thumbnails or motion thresholds to discard genuine motion.
+        digest = sha256()
+        with _png(source, i).open("rb") as frame:
+            for block in iter(lambda: frame.read(1024 * 1024), b""):
+                digest.update(block)
+        ids.append(identities.setdefault(digest.digest(), i))
+
+    packed, slots, pairs = [], [], {}
+    for i, (left, right) in enumerate(zip(ids, ids[1:])):
+        if left == right or i + 2 in cuts:
+            slots.append(None)
+            continue
+        pair = (left, right)
+        if pair not in pairs:
+            if not packed or packed[-1] != left:
+                packed.append(left)
+            pairs[pair] = len(packed) - 1
+            packed.append(right)
+        slots.append(pairs[pair])
+    slots.append(None)  # hold last frame to the end of the clip
+    # Only reindex moving pairs at exactly representable binary time steps.
+    # Avoid extra links and validation when there is little work to save.
+    if packed and (target % count or target // count not in (2, 4, 8, 16)
+                   or len(packed) * 20 > count * 19):
+        return None
+    return packed, slots
+
+
+def _publish_frame(original, output, staging):
+    try:
+        os.link(original, output)
+    except FileExistsError:
+        raise
+    except OSError:
+        # FAT/exFAT, different drives, or the NTFS per-file link limit.
+        # Copy away from the stream reader, then publish a complete file.
+        temp = staging / "copy.part"
+        shutil.copyfile(original, temp)
+        os.rename(temp, output)
+
+
+def _run_packed(plan, source, dest, dimensions, target, run, progress, cancelled):
+    packed, slots = plan
+    factor = target // len(slots)
+    start = last_report = time.monotonic()
+    done = 0
+    progress(0, target, 0.0)
+    with tempfile.TemporaryDirectory(dir=dest.parent, prefix="rift-pairs-") as tmp:
+        scratch = Path(tmp)
+        inputs, outputs = scratch / "in", scratch / "out"
+
+        def publish(available):
+            nonlocal done, last_report
+            while done < target:
+                index = done * len(slots) // target
+                slot = slots[index]
+                if slot is None:
+                    frame = _png(source, index)
+                else:
+                    pos = slot * factor + done % factor
+                    if pos >= available:
+                        break
+                    frame = _png(outputs, pos)
+                _check_cancel(cancelled)
+                _publish_frame(frame, _png(dest, done), scratch)
+                done += 1
+                now = time.monotonic()
+                if now - last_report >= .25 and done < target:
+                    progress(done, target, round(done / (now - start), 2))
+                    last_report = now
+
+        if packed:
+            inputs.mkdir()
+            outputs.mkdir()
+            for i, original in enumerate(packed):
+                _check_cancel(cancelled)
+                _publish_frame(_png(source, original), _png(inputs, i), scratch)
+            run(inputs, outputs, len(packed) * factor, publish)
+        publish(len(packed) * factor)
+    _sequence(dest, target, cancelled, dimensions=dimensions)
+    _check_cancel(cancelled)
+    progress(target, target, round(target / max(1e-6, time.monotonic() - start), 2))
+    return target
+
+
 def interpolate(
     rife: Path, model: Path, source_dir: Path, output_dir: Path, frame_count: int,
     factor: int, gpu: int | None, threads: str,
     progress: Callable[[int, int, float], None], cancelled: Callable[[], bool],
-    *, timeout: float = 7200, dain: bool = False,
+    *, timeout: float = 7200, dain: bool = False, reuse: bool = False,
+    cuts=frozenset(), output_count: int | None = None,
 ) -> int:
     """Run a compatible v4 Vulkan CLI; return the validated output frame count.
 
+    output_count overrides factor for an explicit playback rate. With reuse
+    enabled, identical source frames can share work. cuts holds one-based
+    indices of the first frame after a cut. The caller still guards cuts
+    during encoding for jobs running directly on the original grid.
     progress(completed, target, fps) reports recently emitted output frames/s.
     On the final callback, fps is the overall rate for the process, including startup.
     Timeout is a wall-clock budget in seconds; no forward progress for 180s
@@ -211,8 +341,11 @@ def interpolate(
     _check_cancel(cancelled)
     if type(factor) is not int or factor not in FACTORS:
         raise ValueError("Choose one of the supported 2× to 16× interpolation multipliers.")
-    if type(frame_count) is not int or not 2 <= frame_count <= _MAX_OUTPUT // factor:
+    if type(frame_count) is not int or not 2 <= frame_count <= _MAX_OUTPUT:
         raise ValueError(f"Use at least two source frames and no more than {_MAX_OUTPUT:,} output frames.")
+    target = frame_count * factor if output_count is None else output_count
+    if type(target) is not int or not frame_count <= target <= min(frame_count * 16, _MAX_OUTPUT):
+        raise ValueError(f"Use at most 16× and no more than {_MAX_OUTPUT:,} output frames.")
     if not isinstance(threads, str) or not re.fullmatch(r"[1-8]:[1-8]:[1-8]", threads):
         raise ValueError("Use three thread counts from 1 to 8, e.g. 1:2:2.")
     if gpu is not None and (type(gpu) is not int or not -1 <= gpu <= 15):
@@ -246,24 +379,41 @@ def interpolate(
         raise ValueError("Use separate temporary input, output and model folders.")
     if next(dest.iterdir(), None) is not None:
         raise ValueError("Use an empty output frame folder to avoid overwriting files.")
-    dimensions = _sequence(source, frame_count, cancelled)
-    target = frame_count * factor
-    args = [str(executable), "-v", "-i", str(source), "-o", str(dest), "-n", str(target),
-            "-m", str(model), "-f", "%08d.png", "-j", threads]
-    if gpu is not None:
-        args.extend(("-g", str(gpu)))
-    if dain:
-        args.extend(("-t", "256"))
-    return _run_backend(args, executable.parent, dest, dimensions, target, progress, cancelled, timeout, label)
+    sizes = [0] * frame_count if reuse and not dain else None
+    dimensions = _sequence(source, frame_count, cancelled, sizes=sizes)
+
+    def run(inputs, outputs, total, publish=None):
+        args = [str(executable), "-v", "-i", str(inputs), "-o", str(outputs), "-n", str(total),
+                "-m", str(model), "-f", "%08d.png", "-j", threads]
+        if gpu is not None:
+            args.extend(("-g", str(gpu)))
+        if dain:
+            args.extend(("-t", "256"))
+        return _run_backend(args, executable.parent, outputs, dimensions, total,
+                            progress if publish is None else lambda *_: None,
+                            cancelled, timeout, label, publish=publish)
+
+    if sizes is not None:
+        plan = _reuse_plan(source, sizes, cuts, target, cancelled)
+        if plan is not None:
+            return _run_packed(plan, source, dest, dimensions, target, run, progress, cancelled)
+    return run(source, dest, target)
 
 
-def _run_backend(args, cwd, dest, dimensions, target, progress, cancelled, timeout, label):
+def _run_backend(args, cwd, dest, dimensions, target, progress, cancelled, timeout, label, *, publish=None):
     _check_cancel(cancelled)
     meter = _Meter(target)
     progress(0, target, 0.0)
     start = time.monotonic()
+    env = None
+    vs_dlls = cwd / "Lib" / "site-packages" / "vapoursynth"
+    if (cwd / "python314._pth").is_file() and (vs_dlls / "vsscript.dll").is_file():
+        env = dict(os.environ)
+        for key in ("VAPOURSYNTH_EXTRA_PLUGIN_PATH", "VSSCRIPT_PATH", "PYTHONHOME", "PYTHONPATH"):
+            env.pop(key, None)
+        env["PATH"] = os.pathsep.join(map(str, (vs_dlls, cwd, Path(os.environ["SystemRoot"]) / "System32")))
     try:
-        proc = subprocess.Popen(args, cwd=cwd, stdin=subprocess.DEVNULL,
+        proc = subprocess.Popen(args, cwd=cwd, env=env, stdin=subprocess.DEVNULL,
                                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                 shell=False, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
     except OSError:
@@ -271,7 +421,7 @@ def _run_backend(args, cwd, dest, dimensions, target, progress, cancelled, timeo
     with proc:
         reader = threading.Thread(target=meter.consume, args=(proc.stdout,), daemon=True)
         reader.start()
-        previous = 0
+        previous = prefix = 0
         samples = deque([(start, 0)])
         last_change = last_report = last_check = start
         try:
@@ -286,6 +436,9 @@ def _run_backend(args, cwd, dest, dimensions, target, progress, cancelled, timeo
                 count = meter.count
                 if count > previous:
                     last_change, previous = now, count
+                    if publish is not None:
+                        prefix = meter.contiguous(prefix)
+                        publish(prefix)
                 elif now - last_change > _MAX_PAUSE:
                     raise TimeoutError(f"{label} stopped producing frames. Check Vulkan, model compatibility and disk space.")
                 if now - last_report >= 0.25 and 0 < count < target:

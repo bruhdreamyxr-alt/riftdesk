@@ -7,6 +7,7 @@ import math
 import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import tempfile
 import threading
@@ -23,7 +24,8 @@ FACTORS = (2, 3, 4, 5, 6, 8, 10, 12, 16)
 MAX_OUTPUT_FPS = 480
 MAX_OUTPUT_FRAMES = 60_000
 _PIXELS = 4096 * 4096
-_PROFILES = {"fast": ("superfast", "20"), "balanced": ("veryfast", "18"), "high": ("medium", "16")}
+_PROFILES = {"fast": ("superfast", "20"), "balanced": ("veryfast", "18"), "high": ("medium", "16"),
+             "lossless rgb": ("ultrafast", "0")}
 _FLAGS = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 _FILE = re.compile(r"([0-9]{8})\.png\Z", re.ASCII)
 _MIB = 1024 ** 2
@@ -265,14 +267,14 @@ def _try_amf(quality):
     return quality == "fast" and os.name == "nt"
 
 
-def _run(ffmpeg, args, estimate, progress, cancelled, cwd, stage):
+def _run(ffmpeg, args, estimate, progress, cancelled, cwd, stage, stream=None):
     """Track real completed FFmpeg frames. Bound log memory; never relay raw paths."""
     _cancel(cancelled)
     progress(None)
     command = [str(ffmpeg), "-nostdin", "-hide_banner", "-v", "error", "-xerror",
                "-nostats", "-stats_period", "0.25", "-progress", "pipe:1", "-n", *args]
     try:
-        proc = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+        proc = subprocess.Popen(command, stdin=subprocess.PIPE if stream else subprocess.DEVNULL, stdout=subprocess.PIPE,
                                 stderr=subprocess.PIPE, cwd=cwd, creationflags=_FLAGS)
     except OSError:
         raise ValueError("Could not start FFmpeg. Check the executable and its location.") from None
@@ -291,10 +293,22 @@ def _run(ffmpeg, args, estimate, progress, cancelled, cwd, stage):
                 state["reason"] = "Use an FFmpeg build with the PNG, libx264 and AAC encoders."
             elif b"out of memory" in line.lower() or b"Cannot allocate memory" in line:
                 state["reason"] = "FFmpeg ran out of memory. Try a smaller video."
+    finished = threading.Event()
+    feed_errors = []
+
+    def feed():
+        try:
+            with proc.stdin:
+                stream.write_to(proc.stdin, finished)
+        except BrokenPipeError:
+            pass  # FFmpeg will report its own error, e.g. an unavailable encoder.
+        except Exception as exc:
+            feed_errors.append(exc)
+
     threads = []
     with proc:
         try:
-            for method in (read_progress, read_errors):
+            for method in ((read_progress, read_errors, feed) if stream else (read_progress, read_errors)):
                 t = threading.Thread(target=method, daemon=True)
                 t.start()
                 threads.append(t)
@@ -308,19 +322,22 @@ def _run(ffmpeg, args, estimate, progress, cancelled, cwd, stage):
                     last = frame
                     last_tick = now
                     progress(min(99.9, 100.0 * frame / max(1, estimate)))
-                if now - last_tick > 300:
+                if now - last_tick > 300 and (not stream or stream.ready.is_set()):
                     raise ValueError(f"FFmpeg stopped responding while {stage}. Try a shorter or different clip.")
                 try:
                     proc.wait(timeout=.15)
                 except subprocess.TimeoutExpired:
                     pass
         finally:
+            finished.set()
             if proc.poll() is None:
                 proc.kill()
                 proc.wait()
             for t in threads:
                 t.join()
     _cancel(cancelled)
+    if feed_errors and (proc.returncode == 0 or not isinstance(feed_errors[0], OSError)):
+        raise feed_errors[0]
     if proc.returncode != 0:
         if state["reason"] and "encoder" not in state["reason"]:
             raise ValueError(state["reason"])
@@ -357,9 +374,17 @@ def decode(ffmpeg: str, source: Path, frames_dir: Path, info: dict, quality: str
     if not src.is_file() or not folder.is_dir() or any(folder.iterdir()):
         raise ValueError("Decoding needs a local source and a new empty frame folder.")
     rate = _rate(_ratio(info["fps"]))
-    source_cap = MAX_OUTPUT_FRAMES // min(FACTORS)
+    source_cap = MAX_OUTPUT_FRAMES if info.get("output_rate") else MAX_OUTPUT_FRAMES // min(FACTORS)
     limit = min(source_cap, max(2, int(info.get("max_frames", source_cap))))
     estimate = int(info["estimated_frames"])
+    seek = []
+    preview = info.get("preview_start")
+    if preview is not None:
+        if not 0 <= preview < info["duration"]:
+            raise ValueError("Choose a preview start within the video.")
+        seek = ["-ss", f"{preview + info['video_offset']:.9f}"]
+        limit = min(limit, max(2, round(3 * rate)))
+        estimate = min(estimate, limit)
     if estimate > limit + 1:
         raise ValueError(f"This export would exceed the frame limit. Use a clip of about {limit / float(rate):.1f} seconds or less.")
     filters = ["setpts=PTS-STARTPTS"]
@@ -367,13 +392,23 @@ def decode(ffmpeg: str, source: Path, frames_dir: Path, info: dict, quality: str
         filters.append("bwdif=mode=send_frame:parity=auto:deint=all")
     filters += [f"fps=fps={rate.numerator}/{rate.denominator}:start_time=0:round=near", "format=rgb24"]
     workers = _workers(info)
-    args = ["-filter_threads", str(workers["filters"]), *_VIDEO_INPUT, "-max_pixels", str(_PIXELS),
+    # Detect scene boundaries on the exact normalized RGB frames in this pass.
+    # No lossy proxy, extra decode, or second full-frame read.
+    if info.get("protect_cuts"):
+        filters.extend(["scdet=threshold=15", "metadata=mode=print:key=lavfi.scd.time:file=cuts.txt"])
+    args = ["-filter_threads", str(workers["filters"]), *seek, *_VIDEO_INPUT, "-max_pixels", str(_PIXELS),
             "-threads", str(workers["decodeRead"]), "-i", str(src),
             "-map", f"0:{int(info['video_index'])}", "-an", "-sn", "-dn", "-map_metadata", "-1",
-            "-vf", ",".join(filters), "-fps_mode", "passthrough", "-frames:v", str(limit + 1),
+            "-vf", ",".join(filters), "-fps_mode", "passthrough", "-frames:v", str(limit if preview is not None else limit + 1),
             "-c:v", "png", "-threads", str(workers["decodeWrite"]), "-pred", "none", "-compression_level", "1",
             "-start_number", "1", "-f", "image2", "%08d.png"]
     written = _run(ffmpeg, args, estimate, progress, cancelled, folder, "decoding the video")
+    if info.get("protect_cuts"):
+        manifest = folder / "cuts.txt"
+        with manifest.open(encoding="ascii") as records:
+            info["cuts"] = frozenset(int(m[1]) + 1 for line in records
+                                     if (m := re.match(r"frame:(\d+)\s", line)) and int(m[1]) > 0)
+        manifest.unlink()
     count, info["decoded_png_bytes"] = _count(folder, cancelled, sizes=True)
     if count > limit:
         raise ValueError("Too many decoded frames. Split the clip into smaller sections.")
@@ -382,6 +417,54 @@ def decode(ffmpeg: str, source: Path, frames_dir: Path, info: dict, quality: str
     _cancel(cancelled)
     progress(100.0)
     return count
+
+
+def output_frames(frames, source, target):
+    """Nearest whole output frame. Integer multipliers preserve every source timestamp."""
+    return math.floor(frames * Fraction(target) / Fraction(source) + Fraction(1, 2))
+
+
+def cut_holds(cuts, frames, count):
+    """Map 1-based output slots inside a cut to the preceding 1-based source image."""
+    holds = {}
+    for right in cuts:
+        if 2 <= right <= frames:
+            start = (right - 2) * count // frames + 1
+            end = ((right - 1) * count + frames - 1) // frames
+            for slot in range(start, end):
+                holds[slot + 1] = right - 1
+    return holds
+
+
+class FrameStream:
+    """Feed completed PNGs in order, with one bounded buffer and no partial publication."""
+
+    def __init__(self, folder, source, count, holds, check_frame):
+        self.folder, self.source, self.count = folder, source, count
+        self.holds, self.check_frame = holds, check_frame
+        self.ready = threading.Event()
+        self.abort = threading.Event()
+
+    def write_to(self, pipe, finished):
+        for index in range(1, self.count + 1):
+            original = self.holds.get(index)
+            path = (self.source / f"{original:08d}.png" if original else
+                    self.folder / f"{index:08d}.png")
+            while not finished.is_set() and not self.abort.is_set():
+                validated = self.ready.is_set()
+                try:
+                    self.check_frame(path)
+                    image = path.open("rb")
+                except (OSError, ValueError):
+                    if validated:
+                        raise ValueError("A completed frame could not be read.")
+                    finished.wait(.012)
+                    continue
+                with image:
+                    shutil.copyfileobj(image, pipe, length=256 * 1024)
+                break
+            else:
+                return
 
 
 def encode(ffmpeg: str, source: Path, output_dir: Path, target: Path, info: dict, factor: int,
@@ -395,8 +478,12 @@ def encode(ffmpeg: str, source: Path, output_dir: Path, target: Path, info: dict
         raise FileExistsError("The destination already exists.")
     if not src.is_file() or not folder.is_dir() or type(factor) is not int or factor not in FACTORS or quality not in _PROFILES:
         raise ValueError("Invalid source, frame folder, multiplier or quality.")
-    rate = _rate(_ratio(info["fps"]) * factor)
-    if not 2 * factor <= frame_count <= MAX_OUTPUT_FRAMES or frame_count % factor or _count(folder, cancelled) != frame_count:
+    source_rate = _ratio(info["fps"])
+    rate = _rate(info.get("output_rate", source_rate * factor))
+    stream = info.get("stream")
+    expected = output_frames(info.get("source_frames", frame_count // factor), source_rate, rate)
+    if (not source_rate < rate <= 16 * source_rate or not 2 <= frame_count <= MAX_OUTPUT_FRAMES
+            or frame_count != expected or (not stream and _count(folder, cancelled) != frame_count)):
         raise ValueError("The generated frames are incomplete or out of sequence. Nothing was exported.")
     length = float(Fraction(frame_count) / rate)
     workers = _workers(info)
@@ -405,6 +492,11 @@ def encode(ffmpeg: str, source: Path, output_dir: Path, target: Path, info: dict
                "-framerate", f"{rate.numerator}/{rate.denominator}", "-start_number", "1",
                "-start_number_range", "1", "-threads", str(workers["encodeRead"]), "-max_pixels", str(_PIXELS),
                "-i", "%08d.png"]
+    if stream:
+        command = ["-filter_threads", str(workers["filters"]), "-f", "image2pipe",
+                   "-framerate", f"{rate.numerator}/{rate.denominator}", "-codec:v", "png",
+                   "-probesize", "32", "-analyzeduration", "1", "-threads", str(workers["encodeRead"]),
+                   "-max_pixels", str(_PIXELS), "-i", "pipe:0"]
     use_audio = bool(info.get("audio_enabled", True) and info.get("has_audio"))
     if use_audio:
         command += ["-itsoffset", f"{-info['video_offset']:.9f}", *_VIDEO_INPUT,
@@ -422,9 +514,13 @@ def encode(ffmpeg: str, source: Path, output_dir: Path, target: Path, info: dict
         command += ["-an"]
     sar = _ratio(info["sar"])
     preset, crf = _PROFILES[quality]
-    vf = f"pad=ceil(iw/2)*2:ceil(ih/2)*2:0:0,setsar={sar.numerator}/{sar.denominator}:max=10000,format=yuv420p"
+    lossless = quality == "lossless rgb"
+    pixel_format = "rgb24" if lossless else "yuv420p"
+    padding = "" if lossless else "pad=ceil(iw/2)*2:ceil(ih/2)*2:0:0,"
+    vf = f"{padding}setsar={sar.numerator}/{sar.denominator}:max=10000,format={pixel_format}"
     command += ["-vf", vf, "-fps_mode", "passthrough"]
-    encoders = [("libx264", ["-preset", preset, "-crf", crf, "-threads:v", str(workers["encodeWrite"])])]
+    encoders = [("libx264rgb" if lossless else "libx264",
+                 ["-preset", preset, "-crf", crf, "-threads:v", str(workers["encodeWrite"])])]
     if _try_amf(quality) and rate <= 120:
         # Above 120 FPS use software H.264; real device-specific hardware
         # limits are not inferred from support for the encoder itself.
@@ -433,7 +529,7 @@ def encode(ffmpeg: str, source: Path, output_dir: Path, target: Path, info: dict
         encoders.insert(0, ("h264_amf", ["-quality", "speed", "-rc", "cqp", "-qp_i", "19", "-qp_p", "21"]))
     # Align the MP4 movie edit-list clock with the exact video rate.
     timescale = str(rate.numerator * max(1, 1000 // rate.numerator))
-    tail = ["-pix_fmt", "yuv420p",
+    tail = ["-pix_fmt", pixel_format,
             "-video_track_timescale", timescale, "-movie_timescale", timescale,
             "-movflags", "+faststart", "-t", f"{length:.9f}", "-f", "mp4"]
     with tempfile.TemporaryDirectory(prefix=".rift-", dir=target.parent) as tmp:
@@ -443,17 +539,25 @@ def encode(ffmpeg: str, source: Path, output_dir: Path, target: Path, info: dict
             staged = Path(tmp) / (encoder + ".mp4")
             args = [*command, "-c:v", encoder, *options, *tail, str(staged)]
             try:
-                written = _run(ffmpeg, args, frame_count, progress, cancelled, folder, "encoding MP4")
+                written = _run(ffmpeg, args, frame_count, progress, cancelled, folder, "encoding MP4",
+                               *((stream,) if stream else ()))
                 if written != frame_count or not staged.is_file() or not staged.stat().st_size:
                     raise _ProcessFailure("Not all output frames could be encoded. No partial file was published.")
                 info["encoder_used"] = encoder
                 break
-            except _ProcessFailure:
+            except _ProcessFailure as exc:
+                if lossless:
+                    raise ValueError("Lossless RGB failed. Check disk space and FFmpeg libx264rgb support.") from exc
                 if encoder != "h264_amf":
                     raise
                 _cancel(cancelled)
                 staged.unlink(missing_ok=True)
                 info["encoder_fallback"] = True
+        if stream:
+            while not stream.ready.wait(.05):
+                _cancel(cancelled)
+            if _count(folder, cancelled) != frame_count:
+                raise ValueError("The generated frame sequence is incomplete.")
         _cancel(cancelled)
         if os.name == "nt":
             os.rename(staged, target)

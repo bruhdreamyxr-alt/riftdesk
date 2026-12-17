@@ -47,6 +47,8 @@ class DisplayTests:
         self.source, self.exe = source, executable
         self.app = backend.App(self.args)
         self.ui = desktop.Desktop(self.root, self.args, self.app)
+        # These legacy fixtures verify broad-player-compatible YUV420 output.
+        self.ui.preset.set("Fast")
         self.root.update()
 
     def fail(self, description):
@@ -162,6 +164,14 @@ class DisplayTests:
             self.root.update()
             assert self.ui.rate_summary()[1] == [Fraction(24 * f)]
             assert self.ui.rate_output.cget("text") == str(24 * f), f
+        self.ui.factor.set("FPS")
+        self.ui.target.set("60")
+        self.root.update()
+        assert self.ui.rate_summary()[1] == [Fraction(60)]
+        assert self.ui.compare.instate(["!disabled"])
+        self.ui.target.set("23")
+        assert self.ui.go.instate(["disabled"])
+        self.ui.factor.set("2×")
         self.button("go")
         job = self.spin(lambda: self.active(status="done") or self.active(status="failed"),
                         "Export did not finish", timeout=35)

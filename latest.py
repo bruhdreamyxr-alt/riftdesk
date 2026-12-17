@@ -20,6 +20,8 @@ import subprocess
 import sys
 import threading
 import time
+import tempfile
+from zipfile import ZipFile
 
 # The 4.26 archive's wrapper may report an earlier API version. Check the actual
 # weights rather than trusting that field, the folder name or the file suffix.
@@ -58,6 +60,48 @@ def _digest(path: Path, mtime_ns: int, ctime_ns: int, size: int) -> str:
     return h.hexdigest()
 
 
+CUDA_RELEASE = "RiftDesk-CUDA-runtime.zip"
+CUDA_SHA256 = "a62161263a33252e8f6f62e92ba2277132a0330247f464807b925751b78207ad"
+
+
+def portable_runtime():
+    return Path(os.environ.get("LOCALAPPDATA", tempfile.gettempdir())) / "RiftDesk" / "CUDA" / CUDA_SHA256[:16]
+
+
+def portable_install(path, progress, cancelled):
+    """Use only the fixed release archive, verified before extracting any executable code."""
+    root = portable_runtime()
+    if (root / "python.exe").is_file():
+        return
+    root.parent.mkdir(parents=True, exist_ok=True)
+    if shutil.disk_usage(root.parent).free < 3_500_000_000:
+        raise ValueError("Free at least 3.5 GB for the NVIDIA runtime.")
+    with Path(path).open("rb") as handle:
+        h = sha256()
+        while block := handle.read(2**20):
+            if cancelled():
+                raise InterruptedError
+            h.update(block)
+        if h.hexdigest() != CUDA_SHA256:
+            raise ValueError("Wrong CUDA archive. Download RiftDesk-CUDA-runtime.zip from the 0.7.1 release.")
+        with ZipFile(handle) as archive, tempfile.TemporaryDirectory(dir=root.parent) as tmp:
+            dest = Path(tmp) / "runtime"
+            entries = archive.infolist()
+            for i, entry in enumerate(entries):
+                if cancelled():
+                    raise InterruptedError
+                archive.extract(entry, dest)
+                if i % 100 == 0:
+                    progress(i, len(entries))
+            if not (dest / "python.exe").is_file():
+                raise ValueError("Incomplete CUDA package.")
+            dest.rename(root)
+
+
+def packaged(checkout):
+    return (Path(checkout).parent / "standalone.json").is_file()
+
+
 def unavailable_reason(checkout: Path) -> str:
     """Static preflight only: an empty string does NOT prove that CUDA works."""
     try:
@@ -70,6 +114,12 @@ def unavailable_reason(checkout: Path) -> str:
         st = model.stat()
         if _digest(model, st.st_mtime_ns, st.st_ctime_ns, st.st_size) != _SHA256:
             return "The model does not match the expected 4.26 checkpoint. See CUDA-SETUP.md."
+        if packaged(root) and sys.version_info[:2] != (3, 11):
+            if not (portable_runtime() / "python.exe").is_file():
+                return "Optional NVIDIA backend. Import the CUDA runtime ZIP in Setup or use Vulkan."
+            if not (Path(os.environ["SystemRoot"]) / "System32/nvcuda.dll").is_file():
+                return "This backend needs an NVIDIA CUDA driver. Use RIFE Vulkan on this PC."
+            return ""
         if sys.version_info[:2] not in {(3, 10), (3, 11)}:
             return "Use a Python 3.10 or 3.11 environment for the Practical-RIFE backend."
         missing = [p for p in ("torch", "torchvision", "numpy", "cv2") if find_spec(p) is None]
@@ -278,7 +328,8 @@ def interpolate_latest(checkout: Path, source_dir: Path, output_dir: Path, frame
     env = dict(os.environ)
     env.pop("TORCH_FORCE_NO_WEIGHTS_ONLY_LOAD", None)
     env["TORCH_FORCE_WEIGHTS_ONLY_LOAD"] = "1"
-    args = [sys.executable, "-I", "-B", "-u", str(Path(__file__).resolve()), "--worker",
+    python = str(portable_runtime() / "python.exe") if packaged(checkout) else sys.executable
+    args = [python, "-I", "-B", "-u", str(Path(__file__).resolve()), "--worker",
             str(checkout), str(source), str(output), str(frame_count), str(factor), str(gpu), quality]
     total = frame_count * factor
     state = {"frames": 0, "error": "runtime"}

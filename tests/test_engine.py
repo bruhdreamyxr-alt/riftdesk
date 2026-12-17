@@ -8,6 +8,8 @@ import struct
 import tempfile
 import time
 import unittest
+from unittest.mock import patch
+import subprocess
 import zlib
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from engine import _Meter, interpolate
@@ -59,13 +61,22 @@ class LogTests(unittest.TestCase):
         self.assertEqual(m.count, 2)
 
 
-@unittest.skipIf(os.name == "nt", "Synthetic executable uses a POSIX shebang")
 class EngineTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory(prefix="rift test & ")
         self.addCleanup(self.tmp.cleanup)
         root = Path(self.tmp.name)
-        self.rife = root / "mock rife"
+        self.rife = root / ("mock rife.exe" if os.name == "nt" else "mock rife")
+        if os.name == "nt":
+            # The mock is Python source. Keep the real subprocess, pipes,
+            # cancellation and wait paths, substituting only its interpreter.
+            popen = subprocess.Popen
+            def spawn(args, **kwargs):
+                self.assertEqual(Path(args[0]), self.rife)
+                return popen([sys.executable, "-B", *args], **kwargs)
+            fixture = patch("engine.subprocess.Popen", side_effect=spawn)
+            fixture.start()
+            self.addCleanup(fixture.stop)
         self.rife.write_text(_MOCK)
         self.rife.chmod(0o700)
         self.model, self.src, self.out = [root/name for name in ("rife-v4.26", "input", "out")]

@@ -4,6 +4,7 @@ from __future__ import annotations
 import argparse
 import base64
 from contextlib import suppress
+from concurrent.futures import ThreadPoolExecutor
 from fractions import Fraction
 import hashlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -22,10 +23,10 @@ import time
 from urllib.parse import parse_qs, quote, urlsplit
 import webbrowser
 
-from engine import interpolate, interpolate_vs, vulkan_threads
+from engine import interpolate, interpolate_vs, vulkan_threads, _frame_header, _regular
 from latest import interpolate_latest, usable, unavailable_reason
 from pipeline import (FACTORS, MAX_OUTPUT_FPS, MAX_OUTPUT_FRAMES, probe, decode,
-                      encode, system_resources, video_workers)
+                      encode, system_resources, video_workers, FrameStream, output_frames, cut_holds)
 
 ROOT = Path(__file__).resolve().parent
 MAX_BYTES = 2 * 1024 ** 3
@@ -82,6 +83,31 @@ def clean_error(e) -> str:
     return CONTROL.sub(" ", str(e)).strip()[:350] or "The job could not be completed."
 
 
+def extra_models(root):
+    """Discover NCNN v4 releases for the TNTwise runtime, with dedicated 4.6 and 4.26 slots."""
+    folder = root / "models"
+    if not folder.is_dir():
+        return {}
+    models = {}
+    for path in folder.iterdir():
+        if (not re.fullmatch(r"rife-v4(?:\.[1-9][0-9]?)?(?:-(?:lite|large|heavy))?", path.name)
+                or path.name in {"rife-v4.6", "rife-v4.26"} or not path.is_dir() or path.is_symlink()):
+            continue
+        if all((path / f).is_file() and (path / f).stat().st_size for f in ("flownet.param", "flownet.bin")):
+            models[path.name] = path
+    def order(item):
+        number, _, variant = item[0].removeprefix("rife-v4").partition("-")
+        return -int(number.lstrip(".") or "0"), variant
+    return dict(sorted(models.items(), key=order))
+
+
+def model_label(key):
+    if key.startswith("rife-v4"):
+        return "RIFE " + key[5:].replace("-", " ").replace("lite", "Lite").replace(
+            "heavy", "Heavy").replace("large", "Large")
+    return {"v46": "RIFE v4.6", "v426": "RIFE v4.26"}[key]
+
+
 class QueueFull(ValueError):
     pass
 
@@ -92,9 +118,17 @@ class Job:
         self.id = secrets.token_hex(10)
         self.name = clean(Path(filename).stem)
         self.model_key = model
-        self.model = {"v46": "RIFE v4.6 · Vulkan", "v426": "RIFE v4.26 · Vulkan",
-                      "v426cuda": "RIFE v4.26 · CUDA", "rifevs": "RIFE v4.26 (NCNN/VS)", "dain": "DAIN (NCNN)"}[model]
+        if model in {"v426cuda", "rifevs", "dain"}:
+            self.model = {"v426cuda": "RIFE v4.26 · CUDA", "rifevs": "RIFE v4.26 (NCNN/VS)",
+                          "dain": "DAIN (NCNN)"}[model]
+        else:
+            self.model = model_label(model) + " · Vulkan"
         self.factor, self.quality, self.gpu, self.audio = factor, quality, gpu, audio
+        self.target_fps: Fraction | None = None
+        self.protect_cuts = True
+        self.preview_start: float | None = None
+        self.sceneCuts = 0
+        self.overlap = False
         self.tmp = tempfile.TemporaryDirectory(prefix="riftdesk-", dir=scratch)
         self.folder = Path(self.tmp.name)
         self.input = self.folder / ("source" + Path(filename).suffix.lower())
@@ -118,7 +152,7 @@ class Job:
         keys = ("id", "name", "status", "progress", "message", "sourceFps", "targetFps",
                 "processingFps", "eta", "frames", "totalFrames", "model", "quality",
                 "factor", "sourceRate", "targetRate", "warnings", "encoder", "cpuThreads",
-                "availableRamMiB", "stageSeconds", "vulkanThreads", "scratchEstimateBytes")
+                "availableRamMiB", "stageSeconds", "vulkanThreads", "scratchEstimateBytes", "sceneCuts", "overlap")
         result = {k: getattr(self, k) for k in keys}
         result["output"] = self.output.name if self.output else None
         result["elapsed"] = round((self.ended or time.monotonic()) - self.started, 1) if self.started else 0
@@ -143,6 +177,9 @@ class App:
         self.rife426 = locate("rife-ncnn-vulkan", args.rife426 or known_fork)
         self.model426 = model_path(self.rife426, args.model_dir426, "rife-v4.26")
         self.vulkan426 = bool(self.rife426 and self.model426)
+        self.variants = extra_models(ROOT) if self.rife426 else {}
+        self.vulkan_choices = {"v46": (self.rife, self.model), "v426": (self.rife426, self.model426)}
+        self.vulkan_choices.update({key: (self.rife426, path) for key, path in self.variants.items()})
         self.practical = args.practical.resolve()
         self.cuda426 = bool(usable(self.practical))
         ncnn = ROOT / "bin" / "dain" / ("dain-ncnn-vulkan.exe" if os.name == "nt" else "dain-ncnn-vulkan")
@@ -194,6 +231,9 @@ class App:
                     {"id": "v426", "label": "RIFE v4.26", "backend": "NCNN / Vulkan", "factors": list(FACTORS),
                      "available": self.vulkan426, "detail": ("Compatible Vulkan files found; GPU checked when a job starts."
                      if self.vulkan426 else "Use the TNTwise 20250112 Vulkan build with its matching RIFE v4.26 models.")},
+                    *({"id": key, "label": model_label(key), "backend": "NCNN / Vulkan",
+                       "factors": list(FACTORS), "available": True, "detail": "TNTwise Vulkan model."}
+                      for key in self.variants),
                     {"id": "v426cuda", "label": "RIFE v4.26", "backend": "CUDA / Practical-RIFE", "factors": list(FACTORS),
                      "available": self.cuda426, "detail": self.latest_reason},
                     {"id": "rifevs", "label": "RIFE v4.26", "backend": "NCNN / VapourSynth",
@@ -210,6 +250,8 @@ class App:
             raise QueueFull("Choose one of the supported 2× to 16× multipliers.")
         if not self.ffmpeg or not self.ffprobe:
             raise QueueFull("FFmpeg and ffprobe are required. Follow START-HERE.md, then restart.")
+        if model not in self.vulkan_choices and model not in {"v426cuda", "rifevs", "dain"}:
+            raise QueueFull("Choose an available interpolation model.")
         if model == "v46" and not (self.rife and self.model):
             raise QueueFull("RIFE v4.6 Vulkan isn't set up. See START-HERE.md.")
         if model == "v426" and not self.vulkan426:
@@ -297,11 +339,17 @@ class App:
             info = dict(probe(self.ffprobe, job.input, cancelled=stop))
             stage_done("probe", phase_started)
             fps = rate(info["fps"])
-            final_fps = fps * job.factor
+            final_fps = job.target_fps if job.target_fps is not None else fps * job.factor
+            multiplier = final_fps / fps
+            if not 1 < multiplier <= 16:
+                raise ValueError("Choose an output rate above source FPS and at most 16× source FPS.")
+            if job.target_fps is not None and job.model_key not in self.vulkan_choices:
+                raise ValueError("Custom FPS requires RIFE NCNN / Vulkan. Select a multiplier for this model.")
             if final_fps > MAX_OUTPUT_FPS:
                 raise ValueError(f"Output would exceed {MAX_OUTPUT_FPS} FPS. Choose a lower multiplier.")
-            info["audio_enabled"] = job.audio
-            info["max_frames"] = MAX_OUTPUT_FRAMES // job.factor
+            info.update(audio_enabled=job.audio and job.preview_start is None,
+                        max_frames=MAX_OUTPUT_FRAMES // multiplier, output_rate=final_fps,
+                        preview_start=job.preview_start, protect_cuts=job.protect_cuts)
             width, height = int(info["width"]), int(info["height"])
             if width * height > 4096 * 4096:
                 raise ValueError("This build supports up to 16.7 megapixels per frame.")
@@ -323,22 +371,29 @@ class App:
             stage_done("decode", phase_started)
             if stop():
                 raise InterruptedError
-            if n < 2 or n * job.factor > MAX_OUTPUT_FRAMES:
+            count = output_frames(n, fps, final_fps)
+            info["source_frames"] = n
+            if n < 2 or count > MAX_OUTPUT_FRAMES:
                 raise ValueError(f"Use a clip with at least two frames and at most {MAX_OUTPUT_FRAMES:,} output frames. Split longer clips.")
-            count = n * job.factor
+            cuts = info.get("cuts", frozenset())
+            holds = cut_holds(cuts, n, count)
+            self.change(job, sceneCuts=len(cuts))
             png_bytes = info.get("decoded_png_bytes", 0)
-            scratch_estimate = png_bytes * (job.factor + 1) if png_bytes else None
+            scratch_estimate = round(png_bytes * (multiplier + 1)) if png_bytes else None
             warnings = list(job.warnings)
-            if job.factor > 4:
-                warnings.append(f"{job.factor}× increases synthesis time and scratch disk usage without slowing the exported clip.")
+            if job.quality == "lossless rgb":
+                warnings = [w for w in warnings if not w.startswith("Odd dimensions")]
+            if multiplier > 4:
+                warnings.append(f"{float(multiplier):.2f}× increases synthesis time and scratch disk usage without slowing the exported clip.")
             if final_fps > 120 and job.quality == "fast" and os.name == "nt":
                 warnings.append("Software H.264 is used above 120 FPS; playback support varies by device.")
             with suppress(OSError):
-                if scratch_estimate is not None and png_bytes * job.factor + MIN_FREE > shutil.disk_usage(job.folder).free:
+                if scratch_estimate is not None and png_bytes * multiplier + MIN_FREE > shutil.disk_usage(job.folder).free:
                     warnings.append("Temporary images may need more free space. Output PNG sizes vary with the frames.")
             self.change(job, status="interpolating", progress=16, message=f"Interpolating with {job.model}",
                         frames=0, totalFrames=count, scratchEstimateBytes=scratch_estimate, warnings=warnings)
             phase_started = time.monotonic()
+
             def processed(done, total, throughput):
                 done = max(0, min(count, int(done)))
                 measured = (round(float(throughput), 2) if isinstance(throughput, (int, float))
@@ -346,42 +401,98 @@ class App:
                 eta = round((count - done) / measured, 1) if measured else None
                 self.change(job, frames=done, totalFrames=count, processingFps=measured, eta=eta,
                             progress=round(16 + done * 68 / count, 1))
-            if job.model_key == "v426cuda":
-                actual = interpolate_latest(self.practical, decoded, rendered, n, job.factor, job.gpu,
-                                            processed, stop, timeout=7200, quality=job.quality)
-            elif job.model_key == "rifevs":
-                actual = interpolate_vs(self.vspipe, self.vs_plugin, self.vs_model, decoded,
-                                        rendered, n, job.factor, fps, job.gpu, threads, processed, stop)
-            elif job.model_key == "dain":
-                dain_threads = threads.split(":")
-                dain_threads[1] = "1"
-                actual = interpolate(Path(self.dain), self.dain_model, decoded, rendered, n,
-                                     job.factor, job.gpu, ":".join(dain_threads), processed, stop,
-                                     timeout=7200, dain=True)
-            else:
-                rife_exe, model_dir = (self.rife426, self.model426) if job.model_key == "v426" else (self.rife, self.model)
-                actual = interpolate(Path(rife_exe), model_dir, decoded, rendered, n, job.factor,
-                                     job.gpu, threads, processed, stop, timeout=7200)
-            stage_done("interpolate", phase_started)
-            if stop():
-                raise InterruptedError
-            if actual != count:
-                raise ValueError(f"The backend produced {actual} frames; expected {count}. No partial export was saved.")
-            self.change(job, frames=actual)
-            with suppress(OSError):
-                shutil.rmtree(decoded)
+
+            def synthesize(encoder=None):
+                def stop_render():
+                    # End GPU work immediately if the parallel encoder failed.
+                    if encoder is not None and encoder.done():
+                        encoder.result()
+                    return stop()
+
+                if job.model_key == "v426cuda":
+                    actual = interpolate_latest(self.practical, decoded, rendered, n, job.factor, job.gpu,
+                                                processed, stop, timeout=7200, quality="high" if job.quality == "lossless rgb" else job.quality)
+                elif job.model_key == "rifevs":
+                    actual = interpolate_vs(self.vspipe, self.vs_plugin, self.vs_model, decoded,
+                                            rendered, n, job.factor, fps, job.gpu, threads, processed, stop)
+                elif job.model_key == "dain":
+                    dain_threads = threads.split(":")
+                    dain_threads[1] = "1"
+                    actual = interpolate(Path(self.dain), self.dain_model, decoded, rendered, n,
+                                         job.factor, job.gpu, ":".join(dain_threads), processed, stop,
+                                         timeout=7200, dain=True)
+                else:
+                    rife_exe, model_dir = self.vulkan_choices[job.model_key]
+                    actual = interpolate(Path(rife_exe), model_dir, decoded, rendered, n, job.factor,
+                                         job.gpu, threads, processed, stop_render, timeout=7200,
+                                         reuse=True, cuts=cuts, output_count=count)
+                if actual != count:
+                    raise ValueError(f"The backend produced {actual} frames; expected {count}. No partial export was saved.")
+                stage_done("interpolate", phase_started)
+                if stop():
+                    raise InterruptedError
+                self.change(job, frames=actual)
+
             target = self.output / f"{job.name} - {float(final_fps):.3f}".rstrip("0").rstrip(".")
             target = target.with_name(target.name + f"fps [{job.id[:10]}].mp4")
-            enc_progress = self.stage(job, "encoding", 84, 15, "Writing MP4" + (" with source audio" if job.audio and info.get("has_audio") else " without audio"))
-            phase_started = time.monotonic()
+            message = "Writing MP4" + (" with source audio" if info["audio_enabled"] and info["has_audio"] else " without audio")
+            # Avoid a second full processing pass on capable systems. Retain the
+            # numbered files until validation and any AMF fallback are complete.
+            overlap = (job.model_key in self.vulkan_choices and cpus >= 4 and
+                       (avail_mib or 0) >= max(2048, width * height * 160 // 2**20))
+            self.change(job, overlap=overlap)
             check_output_drive = True
             next_disk = 0.0
-            encode(self.ffmpeg, job.input, rendered, target, info, job.factor, job.quality,
-                   actual, enc_progress, stop)
+            if overlap:
+                def check_frame(path):
+                    st = path.lstat()
+                    if not _regular(st) or st.st_size > 512 * 1024**2 or _frame_header(path) != (width, height):
+                        raise ValueError("Invalid frame in interpolation stream.")
+
+                stream = info["stream"] = FrameStream(rendered, decoded, count, holds, check_frame)
+
+                def encoding_progress(percent):
+                    if stream.ready.is_set() and percent is not None:
+                        self.change(job, progress=round(84 + .15 * percent, 1))
+
+                with ThreadPoolExecutor(max_workers=1, thread_name_prefix="RiftDesk encode") as pool:
+                    future = pool.submit(encode, self.ffmpeg, job.input, rendered, target, info, job.factor,
+                                         job.quality, count, encoding_progress, lambda: stream.abort.is_set() or stop())
+                    try:
+                        synthesize(future)
+                        self.stage(job, "encoding", 84, 15, message)
+                        phase_started = time.monotonic()
+                        stream.ready.set()  # only a validated, successful backend can publish
+                        future.result()
+                    finally:
+                        stream.abort.set()
+            else:
+                synthesize()
+                for index, original in holds.items():
+                    if stop():
+                        raise InterruptedError
+                    src = decoded / f"{original:08d}.png"
+                    dest = rendered / f"{index:08d}.png"
+                    dest.unlink()
+                    try:
+                        os.link(src, dest)
+                    except OSError:
+                        shutil.copyfile(src, dest)
+                with suppress(OSError):
+                    shutil.rmtree(decoded)
+                enc_progress = self.stage(job, "encoding", 84, 15, message)
+                phase_started = time.monotonic()
+                encode(self.ffmpeg, job.input, rendered, target, info, job.factor, job.quality,
+                       count, enc_progress, stop)
+            # With overlap this is the final encoder drain after interpolation.
             stage_done("encode", phase_started)
             enc = info.get("encoder_used")
             message = ("Export complete · AMD AMF" if enc == "h264_amf" else
                        "Export complete · software H.264 fallback" if info.get("encoder_fallback") else "Export complete")
+            if enc == "libx264rgb":
+                message = "Export complete · Lossless RGB"
+            if cuts:
+                message += f" · {len(cuts)} protected cut{'s' if len(cuts) != 1 else ''}"
             self.change(job, status="done", progress=100, message=message, eta=None, output=target, encoder=enc)
         except InterruptedError:
             if low_space and not cancelled():
@@ -542,7 +653,7 @@ class Handler(BaseHTTPRequestHandler):
                 raise ValueError("Choose a supported video file such as MP4, MOV, or MKV.")
             model, quality, gpu, factor, audio = (get("model", "v46"), get("quality", "balanced"), get("gpu", "auto"),
                                                 get("factor", "2"), get("audio", "1"))
-            if model not in {"v46", "v426", "v426cuda", "rifevs", "dain"} or quality not in COLORS or factor not in _FACTOR_TEXT or audio not in {"0", "1"}:
+            if (model not in app.vulkan_choices and model not in {"v426cuda", "rifevs", "dain"}) or quality not in COLORS or factor not in _FACTOR_TEXT or audio not in {"0", "1"}:
                 raise ValueError("Choose a valid model, multiplier, and encoding preset.")
             if gpu != "auto" and not re.fullmatch(r"[0-9]|1[0-5]", gpu):
                 raise ValueError("GPU must be Auto or a device index from 0 to 15.")

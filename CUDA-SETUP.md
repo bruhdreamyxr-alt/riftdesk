@@ -1,5 +1,15 @@
 # Practical-RIFE 4.26 on Windows (optional NVIDIA backend)
 
+## Single-file Windows release
+
+Use **RIFE 4.26 · NCNN / Vulkan** for offline rendering with just RiftDesk.exe, including on NVIDIA GPUs. The EXE includes all supported Vulkan models and the Practical-RIFE 4.26 weights.
+
+Only the optional PyTorch backend needs an extra runtime. With a compatible NVIDIA GPU and CUDA 13 driver, download **RiftDesk-CUDA-runtime.zip** from release 0.7.1. In **Setup → Import CUDA ZIP**, select the ZIP as downloaded. RiftDesk verifies SHA-256 before extracting it under %LOCALAPPDATA%/RiftDesk/CUDA. Allow 3.5 GB free in addition to the archive. Select **RIFE v4.26 · CUDA / Practical-RIFE** in Settings. This runtime includes Python 3.11, PyTorch 2.9.1 with CUDA 13.0, torchvision, NumPy and OpenCV.
+
+Imports and CPU model inference were tested. NVIDIA GPU execution still needs testing on NVIDIA hardware.
+
+## Manual setup for a source checkout
+
 Use this route for the **4.26** checkpoint. It is separate from the prebuilt Vulkan program and requires an NVIDIA GPU with a working CUDA driver. The [official model list](https://github.com/hzwer/Practical-RIFE#trained-model) lists 4.26 as the highest numbered standard model at the time of this build; the author recommends 4.25 for most scenes. A newer release number does not guarantee faster or better output. No models, GPU drivers or Python packages are included.
 
 ## One-time setup

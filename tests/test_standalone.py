@@ -1,0 +1,60 @@
+"""Release inventory, extra model selection and optional runtime checks."""
+import hashlib
+from pathlib import Path
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+from zipfile import ZipFile
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import app
+import latest
+from launcher.stage_release import inventory
+
+
+class PortableTests(unittest.TestCase):
+    def test_required_assets(self):
+        files = inventory()
+        self.assertIn("bin/vapoursynth/vspipe.exe", files)
+        self.assertIn("bin/dain/dain-ncnn-vulkan.exe", files)
+        self.assertIn("bin/vulkan426/rife-ncnn-vulkan.exe", files)
+        self.assertIn("bin/ffmpeg.exe", files)
+        self.assertIn("bin/ffprobe.exe", files)
+        self.assertEqual(files["Practical-RIFE/train_log/flownet.pkl"][0], latest._SHA256)
+        models = [p for p in files if p.startswith("models/rife-v4") and p.endswith("flownet.bin")]
+        self.assertEqual(len(models), 35)
+        for model in models:
+            self.assertIn(model[:-3] + "param", files)
+
+    def test_variant_names_and_missing_pairs(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for name in ("rife-v4", "rife-v4.6", "rife-v4.26", "rife-v4.26-large", "rife-v4.1",
+                         "rife-v4.25-lite", "rife-v4.21", "rife-v4.17", "rife-v3.9", "other"):
+                folder = root / "models" / name
+                folder.mkdir(parents=True)
+                (folder / "flownet.param").write_bytes(b"test")
+                if name != "rife-v4.17":
+                    (folder / "flownet.bin").write_bytes(b"test")
+            self.assertEqual(list(app.extra_models(root)), ["rife-v4.26-large", "rife-v4.25-lite",
+                                                           "rife-v4.21", "rife-v4.1", "rife-v4"])
+            self.assertEqual(app.model_label("rife-v4.26-large"), "RIFE v4.26 Large")
+
+    def test_untrusted_or_cancelled_runtime_does_not_install(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            target = Path(tmp) / "runtime"
+            pack = Path(tmp) / "cuda.zip"
+            with ZipFile(pack, "w") as archive:
+                archive.writestr("python.exe", b"fixture")
+            with patch.object(latest, "portable_runtime", return_value=target), \
+                    patch.object(latest.shutil, "disk_usage") as usage:
+                usage.return_value.free = 5_000_000_000
+                with self.assertRaisesRegex(ValueError, "Wrong CUDA archive"):
+                    latest.portable_install(pack, lambda *a: None, lambda: False)
+                with self.assertRaises(InterruptedError):
+                    latest.portable_install(pack, lambda *a: None, lambda: True)
+                self.assertFalse(target.exists())
+                with patch.object(latest, "CUDA_SHA256", hashlib.sha256(pack.read_bytes()).hexdigest()):
+                    latest.portable_install(pack, lambda *a: None, lambda: False)
+                self.assertEqual((target / "python.exe").read_bytes(), b"fixture")
