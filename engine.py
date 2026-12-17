@@ -19,12 +19,14 @@ import subprocess
 import threading
 import time
 
+from pipeline import FACTORS, MAX_OUTPUT_FRAMES
+
 
 _FRAME = re.compile(r"([0-9]{8})\.png")
 _DONE = re.compile(rb"->\s+(?:.*[/\\])?([0-9]{8})\.png\s+done(?:\s+\(q\s*-\s*\d+(?:\.\d+)?%?\))?\s*$", re.IGNORECASE)
 _PNG = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR"
 _END = b"\x00\x00\x00\x00IEND\xaeB\x60\x82"
-_MAX_OUTPUT = 1_000_000
+_MAX_OUTPUT = MAX_OUTPUT_FRAMES
 _MAX_BYTES = 512 * 1024 * 1024
 _MAX_PAUSE = 180.0
 
@@ -207,10 +209,10 @@ def interpolate(
     also stops the child. Caller owns the scratch directories and their cleanup.
     """
     _check_cancel(cancelled)
-    if type(factor) is not int or factor not in (2, 3, 4):
-        raise ValueError("Choose 2x, 3x, or 4x interpolation.")
+    if type(factor) is not int or factor not in FACTORS:
+        raise ValueError("Choose one of the supported 2× to 16× interpolation multipliers.")
     if type(frame_count) is not int or not 2 <= frame_count <= _MAX_OUTPUT // factor:
-        raise ValueError("Use at least two source frames and no more than 1,000,000 output frames.")
+        raise ValueError(f"Use at least two source frames and no more than {_MAX_OUTPUT:,} output frames.")
     if not isinstance(threads, str) or not re.fullmatch(r"[1-8]:[1-8]:[1-8]", threads):
         raise ValueError("Use three thread counts from 1 to 8, e.g. 1:2:2.")
     if gpu is not None and (type(gpu) is not int or not -1 <= gpu <= 15):

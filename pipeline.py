@@ -18,6 +18,10 @@ _VIDEO_INPUT = [
     "asf,avi,flv,matroska,webm,mov,mp4,m4a,3gp,3g2,mj2,mpeg,mpegts,mpegvideo,mxf,ogg",
     "-max_streams", "64",
 ]
+# Public job controls. Native and web entry points share exactly these caps.
+FACTORS = (2, 3, 4, 5, 6, 8, 10, 12, 16)
+MAX_OUTPUT_FPS = 480
+MAX_OUTPUT_FRAMES = 60_000
 _PIXELS = 4096 * 4096
 _PROFILES = {"fast": ("superfast", "20"), "balanced": ("veryfast", "18"), "high": ("medium", "16")}
 _FLAGS = getattr(subprocess, "CREATE_NO_WINDOW", 0)
@@ -131,8 +135,8 @@ def _ratio(value):
 
 
 def _rate(rate):
-    if not 1 <= rate <= 480:
-        raise ValueError("The video frame rate must be between 1 and 480 FPS.")
+    if not 1 <= rate <= MAX_OUTPUT_FPS:
+        raise ValueError(f"The video frame rate must be between 1 and {MAX_OUTPUT_FPS} FPS.")
     return rate.limit_denominator(100_000)
 
 
@@ -206,7 +210,7 @@ def probe(ffprobe: str, source: Path, cancelled=lambda: False) -> dict:
     if round(rotation) % 180 == 90:
         width, height, sar = height, width, 1 / sar
     average, base = _ratio(video.get("avg_frame_rate")), _ratio(video.get("r_frame_rate"))
-    rate = _rate(average if 1 <= average <= 480 else base)
+    rate = _rate(average if 1 <= average <= MAX_OUTPUT_FPS else base)
     # A mismatch is a hint, not a conclusive test. Always use PTS-based sampling.
     irregular = bool(average > 0 and base > 0 and abs(base / average - 1) > Fraction(1, 1000))
     container = meta.get("format", {})
@@ -353,7 +357,8 @@ def decode(ffmpeg: str, source: Path, frames_dir: Path, info: dict, quality: str
     if not src.is_file() or not folder.is_dir() or any(folder.iterdir()):
         raise ValueError("Decoding needs a local source and a new empty frame folder.")
     rate = _rate(_ratio(info["fps"]))
-    limit = min(30_000, max(2, int(info.get("max_frames", 30_000))))
+    source_cap = MAX_OUTPUT_FRAMES // min(FACTORS)
+    limit = min(source_cap, max(2, int(info.get("max_frames", source_cap))))
     estimate = int(info["estimated_frames"])
     if estimate > limit + 1:
         raise ValueError(f"This export would exceed the frame limit. Use a clip of about {limit / float(rate):.1f} seconds or less.")
@@ -388,11 +393,11 @@ def encode(ffmpeg: str, source: Path, output_dir: Path, target: Path, info: dict
         raise ValueError("Choose a writable local MP4 destination.")
     if os.path.lexists(target):
         raise FileExistsError("The destination already exists.")
-    if not src.is_file() or not folder.is_dir() or factor not in (2, 3, 4) or quality not in _PROFILES:
+    if not src.is_file() or not folder.is_dir() or type(factor) is not int or factor not in FACTORS or quality not in _PROFILES:
         raise ValueError("Invalid source, frame folder, multiplier or quality.")
-    if not 2 * factor <= frame_count <= 60_000 or frame_count % factor or _count(folder, cancelled) != frame_count:
-        raise ValueError("The generated frames are incomplete or out of sequence. Nothing was exported.")
     rate = _rate(_ratio(info["fps"]) * factor)
+    if not 2 * factor <= frame_count <= MAX_OUTPUT_FRAMES or frame_count % factor or _count(folder, cancelled) != frame_count:
+        raise ValueError("The generated frames are incomplete or out of sequence. Nothing was exported.")
     length = float(Fraction(frame_count) / rate)
     workers = _workers(info)
     command = ["-filter_threads", str(workers["filters"]),
@@ -420,12 +425,16 @@ def encode(ffmpeg: str, source: Path, output_dir: Path, target: Path, info: dict
     vf = f"pad=ceil(iw/2)*2:ceil(ih/2)*2:0:0,setsar={sar.numerator}/{sar.denominator}:max=10000,format=yuv420p"
     command += ["-vf", vf, "-fps_mode", "passthrough"]
     encoders = [("libx264", ["-preset", preset, "-crf", crf, "-threads:v", str(workers["encodeWrite"])])]
-    if _try_amf(quality):
+    if _try_amf(quality) and rate <= 120:
+        # Above 120 FPS use software H.264; real device-specific hardware
+        # limits are not inferred from support for the encoder itself.
         # Try the real render, not just an encoder-list check. Missing GPUs/drivers,
         # unsupported dimensions or unsupported rates fall back before publication.
         encoders.insert(0, ("h264_amf", ["-quality", "speed", "-rc", "cqp", "-qp_i", "19", "-qp_p", "21"]))
+    # Align the MP4 movie edit-list clock with the exact video rate.
+    timescale = str(rate.numerator * max(1, 1000 // rate.numerator))
     tail = ["-pix_fmt", "yuv420p",
-            "-video_track_timescale", str(rate.numerator * max(1, 1000 // rate.numerator)),
+            "-video_track_timescale", timescale, "-movie_timescale", timescale,
             "-movflags", "+faststart", "-t", f"{length:.9f}", "-f", "mp4"]
     with tempfile.TemporaryDirectory(prefix=".rift-", dir=target.parent) as tmp:
         info["encoder_fallback"] = False

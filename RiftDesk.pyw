@@ -1,14 +1,22 @@
 """Open the RiftDesk desktop window without a console on Windows."""
 from pathlib import Path
 import sys
+import time
 
 # Use the app beside this launcher even when invoked through a shortcut.
-sys.path.insert(0, str(Path(__file__).resolve().parent))
+root = Path(__file__).resolve().parent
+sys.path.insert(0, str(root))
 sys.dont_write_bytecode = True
 
 try:
     if sys.version_info < (3, 10):
         raise RuntimeError("RiftDesk needs Python 3.10 or newer.")
+    lock = root / ".rift-update.lock"
+    deadline = time.monotonic() + 6
+    while lock.is_dir() and time.monotonic() < deadline:
+        time.sleep(.1)
+    if lock.is_dir():
+        raise RuntimeError("RiftDesk is still applying an update. Wait a few seconds and reopen.")
     from desktop import main
     sys.exit(main())
 except Exception as exc:

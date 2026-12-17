@@ -26,6 +26,15 @@ import time
 # See CUDA-SETUP.md for public digest references and trust limitations.
 _SHA256 = "45c7f74156704769dc9f85cfcaf8552e1e926f9399dcfa3a553dee88fac6f53f"
 _SIZE = 24_636_301
+# Keep this isolated worker runnable with python -I (no app-directory imports).
+# A regression test checks these bounds against the public pipeline constants.
+_FACTORS = (2, 3, 4, 5, 6, 8, 10, 12, 16)
+_MAX_OUTPUT_FRAMES = 60_000
+
+
+def _valid_grid(count: int, factor: int) -> bool:
+    return (type(factor) is int and factor in _FACTORS and type(count) is int
+            and 2 <= count <= _MAX_OUTPUT_FRAMES // factor)
 _FILES = ("inference_video.py", "model/loss.py", "model/warplayer.py",
           "train_log/RIFE_HDv3.py", "train_log/IFNet_HDv3.py", "train_log/flownet.pkl")
 _ERRORS = {
@@ -132,6 +141,9 @@ def _render(source: Path, output: Path, count: int, factor: int, read, predict, 
 
 def _worker(checkout: Path, source: Path, output: Path, count: int, factor: int,
             gpu: int, quality: str) -> int:
+    if not _valid_grid(count, factor) or not 0 <= gpu <= 63 or quality not in {"fast", "balanced", "high"}:
+        print("RD_ERROR setup", flush=True)
+        return 2
     stage = "setup"
     try:
         # Recheck the digest in this fresh process before importing model code.
@@ -250,8 +262,7 @@ def interpolate_latest(checkout: Path, source_dir: Path, output_dir: Path, frame
         raise InterruptedError("Cancelled.")
     if gpu is None:
         gpu = 0
-    if (type(frame_count) is not int or frame_count < 2 or type(factor) is not int
-            or factor not in (2, 3, 4) or type(gpu) is not int or not 0 <= gpu <= 63
+    if (not _valid_grid(frame_count, factor) or type(gpu) is not int or not 0 <= gpu <= 63
             or quality not in {"fast", "balanced", "high"} or not math.isfinite(timeout) or timeout <= 0):
         raise ValueError("Invalid CUDA interpolation settings.")
     checkout = Path(checkout).resolve()

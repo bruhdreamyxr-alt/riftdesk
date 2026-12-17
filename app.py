@@ -24,7 +24,8 @@ import webbrowser
 
 from engine import interpolate, vulkan_threads
 from latest import interpolate_latest, usable, unavailable_reason
-from pipeline import probe, decode, encode, system_resources, video_workers
+from pipeline import (FACTORS, MAX_OUTPUT_FPS, MAX_OUTPUT_FRAMES, probe, decode,
+                      encode, system_resources, video_workers)
 
 ROOT = Path(__file__).resolve().parent
 MAX_BYTES = 2 * 1024 ** 3
@@ -33,6 +34,7 @@ ALLOWED_EXT = {".mp4", ".mov", ".m4v", ".mkv", ".webm", ".avi", ".mpg", ".mpeg",
                ".ts", ".m2ts", ".wmv", ".3gp", ".flv"}
 TERMINAL = {"done", "failed", "cancelled"}
 COLORS = {"fast", "balanced", "high"}
+_FACTOR_TEXT = frozenset(map(str, FACTORS))
 ROUTE = re.compile(r"/api/jobs/([a-f0-9]{20})/(file|cancel)\Z")
 CONTROL = re.compile(r"[\x00-\x1f\x7f]+")
 UNSAFE_NAME = re.compile(r'[<>:"/\\|?*]')
@@ -71,7 +73,7 @@ def model_path(rife: str | None, override: Path | None, label: str = "rife-v4.6"
 
 def rate(v) -> Fraction:
     f = Fraction(str(v))
-    if not (0 < f <= 480):
+    if not (0 < f <= MAX_OUTPUT_FPS):
         raise ValueError("This source frame rate is unsupported.")
     return f
 
@@ -158,20 +160,23 @@ class App:
         vulkan = bool(self.rife and self.model)
         return {"token": self.token, "outDir": str(self.output),
                 "ffmpeg": bool(self.ffmpeg and self.ffprobe), "rife": vulkan, "latest": self.latest,
-                "maxBytes": MAX_BYTES, "logicalCpuCount": self.logical_cpu_count, "defaultModel": ("v426" if self.vulkan426 else "v426cuda" if self.cuda426 else "v46" if vulkan else "v426"),
+                "maxBytes": MAX_BYTES, "logicalCpuCount": self.logical_cpu_count,
+                "factors": list(FACTORS), "maxOutputFps": MAX_OUTPUT_FPS, "maxOutputFrames": MAX_OUTPUT_FRAMES, "defaultModel": ("v426" if self.vulkan426 else "v426cuda" if self.cuda426 else "v46" if vulkan else "v426"),
                 "models": [
-                    {"id": "v46", "label": "RIFE v4.6", "backend": "Vulkan",
+                    {"id": "v46", "label": "RIFE v4.6", "backend": "Vulkan", "factors": list(FACTORS),
                      "available": vulkan, "detail": ("Files found; GPU checked when a job starts."
                       if vulkan else "Set up the official Vulkan executable and its RIFE v4.6 model.")},
-                    {"id": "v426", "label": "RIFE v4.26", "backend": "Vulkan",
+                    {"id": "v426", "label": "RIFE v4.26", "backend": "Vulkan", "factors": list(FACTORS),
                      "available": self.vulkan426, "detail": ("Compatible Vulkan files found; GPU checked when a job starts."
                      if self.vulkan426 else "Use the TNTwise 20250112 Vulkan build with its matching RIFE v4.26 models.")},
-                    {"id": "v426cuda", "label": "RIFE v4.26", "backend": "CUDA / Practical-RIFE",
+                    {"id": "v426cuda", "label": "RIFE v4.26", "backend": "CUDA / Practical-RIFE", "factors": list(FACTORS),
                      "available": self.cuda426, "detail": self.latest_reason},
                 ]}
 
     def register(self, filename: str, model: str, factor: int, quality: str,
                  gpu: int | None, audio: bool, length: int) -> Job:
+        if type(factor) is not int or factor not in FACTORS:
+            raise QueueFull("Choose one of the supported 2× to 16× multipliers.")
         if not self.ffmpeg or not self.ffprobe:
             raise QueueFull("FFmpeg and ffprobe are required. Follow START-HERE.md, then restart.")
         if model == "v46" and not (self.rife and self.model):
@@ -256,10 +261,10 @@ class App:
             stage_done("probe", phase_started)
             fps = rate(info["fps"])
             final_fps = fps * job.factor
-            if final_fps > 480:
-                raise ValueError("Output would exceed 480 FPS. Choose a lower multiplier.")
+            if final_fps > MAX_OUTPUT_FPS:
+                raise ValueError(f"Output would exceed {MAX_OUTPUT_FPS} FPS. Choose a lower multiplier.")
             info["audio_enabled"] = job.audio
-            info["max_frames"] = 60_000 // job.factor
+            info["max_frames"] = MAX_OUTPUT_FRAMES // job.factor
             width, height = int(info["width"]), int(info["height"])
             if width * height > 4096 * 4096:
                 raise ValueError("This build supports up to 16.7 megapixels per frame.")
@@ -281,12 +286,16 @@ class App:
             stage_done("decode", phase_started)
             if stop():
                 raise InterruptedError
-            if n < 2 or n * job.factor > 60_000:
-                raise ValueError("Use a clip with at least two frames and at most 60,000 output frames. Split longer clips.")
+            if n < 2 or n * job.factor > MAX_OUTPUT_FRAMES:
+                raise ValueError(f"Use a clip with at least two frames and at most {MAX_OUTPUT_FRAMES:,} output frames. Split longer clips.")
             count = n * job.factor
             png_bytes = info.get("decoded_png_bytes", 0)
             scratch_estimate = png_bytes * (job.factor + 1) if png_bytes else None
             warnings = list(job.warnings)
+            if job.factor > 4:
+                warnings.append(f"{job.factor}× increases synthesis time and scratch disk usage without slowing the exported clip.")
+            if final_fps > 120 and job.quality == "fast" and os.name == "nt":
+                warnings.append("Software H.264 is used above 120 FPS; playback support varies by device.")
             with suppress(OSError):
                 if scratch_estimate is not None and png_bytes * job.factor + MIN_FREE > shutil.disk_usage(job.folder).free:
                     warnings.append("Temporary images may need more free space. Output PNG sizes vary with the frames.")
@@ -487,7 +496,7 @@ class Handler(BaseHTTPRequestHandler):
                 raise ValueError("Choose a supported video file such as MP4, MOV, or MKV.")
             model, quality, gpu, factor, audio = (get("model", "v46"), get("quality", "balanced"), get("gpu", "auto"),
                                                 get("factor", "2"), get("audio", "1"))
-            if model not in {"v46", "v426", "v426cuda"} or quality not in COLORS or factor not in {"2", "3", "4"} or audio not in {"0", "1"}:
+            if model not in {"v46", "v426", "v426cuda"} or quality not in COLORS or factor not in _FACTOR_TEXT or audio not in {"0", "1"}:
                 raise ValueError("Choose a valid model, multiplier, and encoding preset.")
             if gpu != "auto" and not re.fullmatch(r"[0-9]|1[0-5]", gpu):
                 raise ValueError("GPU must be Auto or a device index from 0 to 15.")

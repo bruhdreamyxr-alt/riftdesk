@@ -1,4 +1,8 @@
-"""Opt-in private GitHub release updater for RiftDesk. Never stores credentials."""
+"""Opt-in private GitHub release updater for RiftDesk. Never stores credentials.
+
+Release updates are source-only. The separately distributed stable Windows
+launcher EXE, GPU tools, models and local settings are preserved.
+"""
 from __future__ import annotations
 
 import argparse
