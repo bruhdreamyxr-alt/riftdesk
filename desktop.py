@@ -61,7 +61,8 @@ def parse_args(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", type=Path, default=Path.home() / "Downloads" / "RiftDesk")
     parser.add_argument("--scratch", type=Path, default=Path(tempfile.gettempdir()))
-    for name in ("ffmpeg", "ffprobe", "rife", "rife426", "model-dir", "model-dir426"):
+    for name in ("ffmpeg", "ffprobe", "rife", "rife426", "model-dir", "model-dir426",
+                 "dain", "dain-model", "vspipe", "vs-rife-plugin", "vs-rife-model"):
         parser.add_argument("--" + name, type=Path)
     parser.add_argument("--practical", type=Path, default=ROOT / "Practical-RIFE")
     parser.add_argument("--smoke-test", action="store_true", help="Run a local staging test without opening a window")
@@ -734,7 +735,11 @@ class Desktop:
         except (ValueError, OSError) as exc:
             self.notice.set(clean_error(exc))
             return
-        args = (self.models[self.model.get()]["id"], self.current_factor(),
+        selected_backend = self.models[self.model.get()]
+        if selected_backend.get("gpuOnly") and self.gpu.get() == "-1":
+            self.gpu.set("Auto")
+            self.notice.set("This backend uses a Vulkan GPU; switched the GPU setting to Auto.")
+        args = (selected_backend["id"], self.current_factor(),
                 self.preset.get().lower(), None if self.gpu.get() == "Auto" else int(self.gpu.get()),
                 self.audio.get())
         self.follow = True

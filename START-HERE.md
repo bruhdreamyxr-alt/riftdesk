@@ -30,3 +30,37 @@ From [the same pinned GitHub release](https://github.com/TNTwise/rife-ncnn-vulka
 - On a supported **NVIDIA** GPU, [CUDA-SETUP.md](CUDA-SETUP.md) covers the optional Practical-RIFE setup. RiftDesk.exe prefers a local `.venv` if you deliberately created one.
 
 RIFE 4.26 Vulkan upstream: [TNTwise's release](https://github.com/TNTwise/rife-ncnn-vulkan/releases/tag/20250112). Model family: [Practical-RIFE](https://github.com/hzwer/Practical-RIFE).
+
+# Optional Windows interpolation backends
+
+RiftDesk keeps the existing **RIFE NCNN / Vulkan** and CUDA options. There are
+two additional choices in the model selector. A missing dependency is listed
+as setup-required. After installing dependencies, restart RiftDesk.
+
+## RIFE 4.26 NCNN / VapourSynth
+
+This is not the CUDA or PyTorch implementation. Use an x64 VapourSynth
+installation with a working native VSPipe and the x64 IMWRI plugin:
+- [VapourSynth installation](https://www.vapoursynth.com/doc/installation.html)
+- [IMWRI x64 release](https://github.com/vapoursynth/vs-imwri/releases/tag/R2)
+- [RIFE plugin r9_mod_v33](https://github.com/styler00dollar/VapourSynth-RIFE-ncnn-Vulkan/releases/tag/r9_mod_v33)
+- [Matching RIFE v4.26 models](https://github.com/styler00dollar/VapourSynth-RIFE-ncnn-Vulkan/tree/r9_mod_v33/models)
+
+Place the RIFE x64 DLL at `bin/vapoursynth/librife_windows_x86-64.dll` and its
+matching `rife-v4.26_ensembleFalse` model folder beside it. IMWRI can be
+autoloaded by VapourSynth, or placed as `imwri.dll` beside the RIFE DLL.
+Keep the actual native VSPipe on PATH, in `bin/vapoursynth`, or in the
+Scripts directory of the local `bin/vapoursynth/runtime` environment.
+Alternatively set `--vspipe`, `--vs-rife-plugin`, and `--vs-rife-model`.
+Use a Vulkan GPU and try a short 2x render first.
+
+## DAIN NCNN / Vulkan (legacy)
+
+Extract the [tested 2021 Windows release](https://github.com/nihui/dain-ncnn-vulkan/releases/tag/20210210)
+under `bin/dain`, keeping the `best` model and DLL beside its executable.
+The original ZIP's wrapper directory is supported. You can also use
+`--dain` and `--dain-model`. The newer 20220728 build crashed on the tested Radeon. The 20210210
+build completed an actual GPU render. Prefer RIFE for everyday jobs.
+
+RiftDesk will not silently substitute another engine, fake missing frames,
+or save a partial export if one of these options fails.

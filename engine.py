@@ -199,7 +199,7 @@ def interpolate(
     rife: Path, model: Path, source_dir: Path, output_dir: Path, frame_count: int,
     factor: int, gpu: int | None, threads: str,
     progress: Callable[[int, int, float], None], cancelled: Callable[[], bool],
-    *, timeout: float = 7200,
+    *, timeout: float = 7200, dain: bool = False,
 ) -> int:
     """Run a compatible v4 Vulkan CLI; return the validated output frame count.
 
@@ -219,16 +219,26 @@ def interpolate(
         raise ValueError("Select Auto, CPU, or a valid GPU index.")
     if (type(timeout) not in (int, float) or not math.isfinite(timeout) or not 0 < timeout <= 604800):
         raise ValueError("Invalid interpolation time limit.")
-    executable = _path(rife, "RIFE executable", folder=False)
+    label = "DAIN" if dain else "RIFE"
+    if dain and gpu == -1:
+        raise ValueError("DAIN needs a Vulkan GPU. Choose Auto or a GPU index.")
+    executable = _path(rife, label + " executable", folder=False)
     if os.name == "nt" and executable.suffix.lower() != ".exe":
         raise ValueError("Use a native RIFE .exe, not a batch file or shortcut.")
-    model = _path(model, "RIFE model folder", folder=True)
-    if not model.name.startswith("rife-v4") or any(k in str(model) for k in ("rife-v2", "rife-v3")):
-        raise ValueError("Choose an NCNN model folder named rife-v4 or rife-v4.x.")
-    for filename in ("flownet.param", "flownet.bin"):
-        blob = _path(model / filename, "model file " + filename, folder=False)
-        if not blob.stat().st_size:
-            raise ValueError("A RIFE model file is empty. Re-extract the NCNN model.")
+    model = _path(model, label + " model folder", folder=True)
+    if dain:
+        if model.name != "best":
+            raise ValueError("Use the official DAIN model folder named best.")
+        stems = ("depthnet", "flownet", "ctxnet", "interpolation")
+    else:
+        if not model.name.startswith("rife-v4") or any(k in str(model) for k in ("rife-v2", "rife-v3")):
+            raise ValueError("Choose an NCNN model folder named rife-v4 or rife-v4.x.")
+        stems = ("flownet",)
+    for stem in stems:
+        for ext in (".param", ".bin"):
+            blob = _path(model / (stem + ext), label + " model file", folder=False)
+            if not blob.stat().st_size:
+                raise ValueError("A model file is empty. Re-extract the upstream model.")
     source = _path(source_dir, "source frame folder", folder=True)
     dest = _path(output_dir, "output frame folder", folder=True)
     if (source == dest or source in dest.parents or dest in source.parents or
@@ -242,16 +252,22 @@ def interpolate(
             "-m", str(model), "-f", "%08d.png", "-j", threads]
     if gpu is not None:
         args.extend(("-g", str(gpu)))
+    if dain:
+        args.extend(("-t", "256"))
+    return _run_backend(args, executable.parent, dest, dimensions, target, progress, cancelled, timeout, label)
+
+
+def _run_backend(args, cwd, dest, dimensions, target, progress, cancelled, timeout, label):
     _check_cancel(cancelled)
     meter = _Meter(target)
     progress(0, target, 0.0)
     start = time.monotonic()
     try:
-        proc = subprocess.Popen(args, cwd=executable.parent, stdin=subprocess.DEVNULL,
+        proc = subprocess.Popen(args, cwd=cwd, stdin=subprocess.DEVNULL,
                                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                 shell=False, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
     except OSError:
-        raise RuntimeError("RIFE failed to start. Verify that its executable and runtime files are installed.") from None
+        raise RuntimeError(f"{label} failed to start. Verify that its executable and runtime files are installed.") from None
     with proc:
         reader = threading.Thread(target=meter.consume, args=(proc.stdout,), daemon=True)
         reader.start()
@@ -263,7 +279,7 @@ def interpolate(
                 _check_cancel(cancelled)
                 now = time.monotonic()
                 if now - start > timeout:
-                    raise TimeoutError("RIFE exceeded the job time limit. Try a shorter clip.")
+                    raise TimeoutError(f"{label} exceeded the job time limit. Try a shorter clip.")
                 if now - last_change >= 1.0 and now - last_check >= 0.4:
                     meter.from_files(dest, dimensions)
                     last_check = now
@@ -271,7 +287,7 @@ def interpolate(
                 if count > previous:
                     last_change, previous = now, count
                 elif now - last_change > _MAX_PAUSE:
-                    raise TimeoutError("RIFE stopped producing frames. Check Vulkan, model compatibility and disk space.")
+                    raise TimeoutError(f"{label} stopped producing frames. Check Vulkan, model compatibility and disk space.")
                 if now - last_report >= 0.25 and 0 < count < target:
                     while len(samples) > 1 and samples[1][0] <= now - 4.0:
                         samples.popleft()
@@ -288,9 +304,58 @@ def interpolate(
             reader.join(timeout=2.0)
     elapsed = max(time.monotonic() - start, 1e-6)
     _check_cancel(cancelled)
+    if label == "DAIN" and proc.returncode in (3221225477, -1073741819):
+        raise RuntimeError("The legacy DAIN binary crashed on this Vulkan device (0xC0000005). Choose RIFE NCNN or try a different GPU.")
     if proc.returncode != 0 or meter.error:
-        raise RuntimeError(meter.error or "RIFE stopped unexpectedly. Check your Vulkan driver and model compatibility.")
+        raise RuntimeError(meter.error or f"{label} stopped unexpectedly. Check the backend setup and Vulkan driver.")
     _sequence(dest, target, cancelled, dimensions=dimensions)
     _check_cancel(cancelled)
     progress(target, target, round(target / elapsed, 2))
     return target
+
+
+def interpolate_vs(vspipe, plugin, model, source, dest, count, factor, fps, gpu, threads,
+                   progress, cancelled, timeout=7200):
+    _check_cancel(cancelled)
+    if gpu == -1:
+        raise ValueError("RIFE VapourSynth needs a Vulkan GPU. Choose Auto or a GPU index.")
+    vspipe = _path(Path(vspipe), "VSPipe executable", folder=False)
+    if os.name == "nt" and vspipe.suffix.lower() != ".exe":
+        raise ValueError("Configure the native VSPipe.exe, not a batch launcher.")
+    plugin = _path(plugin, "VapourSynth RIFE plugin", folder=False)
+    model = _path(model, "VapourSynth model folder", folder=True)
+    for name in ("flownet.param", "flownet.bin"):
+        if not _path(model / name, "VapourSynth model file", folder=False).stat().st_size:
+            raise ValueError("A VapourSynth model file is empty.")
+    source = _path(source, "source frame folder", folder=True)
+    dest = _path(dest, "output frame folder", folder=True)
+    if source == dest or next(dest.iterdir(), None) is not None:
+        raise ValueError("VapourSynth needs a separate empty output folder.")
+    dims = _sequence(source, count, cancelled)
+    num, den = fps.numerator, fps.denominator
+    target = count * factor
+    gpu_opt = f", gpu_id={gpu}" if gpu is not None else ""
+    script = dest.parent / "riftdesk.vpy"
+    lines = [
+        "import vapoursynth as vs",
+        "core = vs.core",
+        "core.num_threads = 2",
+        "core.max_cache_size = 256",
+        "if not hasattr(core, 'imwri'):",
+        f"    core.std.LoadPlugin(path={ascii(str(plugin.parent / 'imwri.dll'))})",
+        f"core.std.LoadPlugin(path={ascii(str(plugin))})",
+        f"clip = core.imwri.Read({ascii(str(source / '%08d.png'))}, firstnum=1)",
+        f"clip = core.std.AssumeFPS(clip, fpsnum={num}, fpsden={den})",
+        "clip = core.resize.Point(clip, format=vs.RGBS)",
+        f"clip = core.rife.RIFE(clip, model=72, model_path={ascii(str(model))}, "
+        f"factor_num={factor}, gpu_thread={min(2, int(threads.split(':')[1]))}{gpu_opt})",
+        f"assert clip.num_frames == {target}, 'unexpected VapourSynth output frame count'",
+        "clip = core.resize.Point(clip, format=vs.RGB24)",
+        f"clip = core.imwri.Write(clip, 'PNG', {ascii(str(dest / '%08d.png'))}, "
+        "firstnum=1, quality=85, dither=False, overwrite=False)",
+        "clip.set_output()",
+    ]
+    with script.open("x", encoding="utf-8") as handle:
+        handle.write("\n".join(lines) + "\n")
+    return _run_backend([str(vspipe), "--requests", "2", str(script), "--"], vspipe.parent,
+                        dest, dims, target, progress, cancelled, timeout, "RIFE VapourSynth")

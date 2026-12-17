@@ -22,7 +22,7 @@ import time
 from urllib.parse import parse_qs, quote, urlsplit
 import webbrowser
 
-from engine import interpolate, vulkan_threads
+from engine import interpolate, interpolate_vs, vulkan_threads
 from latest import interpolate_latest, usable, unavailable_reason
 from pipeline import (FACTORS, MAX_OUTPUT_FPS, MAX_OUTPUT_FRAMES, probe, decode,
                       encode, system_resources, video_workers)
@@ -93,7 +93,7 @@ class Job:
         self.name = clean(Path(filename).stem)
         self.model_key = model
         self.model = {"v46": "RIFE v4.6 · Vulkan", "v426": "RIFE v4.26 · Vulkan",
-                      "v426cuda": "RIFE v4.26 · CUDA"}[model]
+                      "v426cuda": "RIFE v4.26 · CUDA", "rifevs": "RIFE v4.26 (NCNN/VS)", "dain": "DAIN (NCNN)"}[model]
         self.factor, self.quality, self.gpu, self.audio = factor, quality, gpu, audio
         self.tmp = tempfile.TemporaryDirectory(prefix="riftdesk-", dir=scratch)
         self.folder = Path(self.tmp.name)
@@ -145,6 +145,31 @@ class App:
         self.vulkan426 = bool(self.rife426 and self.model426)
         self.practical = args.practical.resolve()
         self.cuda426 = bool(usable(self.practical))
+        ncnn = ROOT / "bin" / "dain" / ("dain-ncnn-vulkan.exe" if os.name == "nt" else "dain-ncnn-vulkan")
+        if not ncnn.is_file():
+            for folder in ("dain-ncnn-vulkan-20210210-windows", "dain-ncnn-vulkan-20220728-windows"):
+                portable = ncnn.parent / folder / ncnn.name
+                if portable.is_file():
+                    ncnn = portable
+                    break
+        self.dain = locate("dain-ncnn-vulkan", getattr(args, "dain", None) or (ncnn if ncnn.is_file() else None))
+        self.dain_model = getattr(args, "dain_model", None) or (
+            (Path(self.dain).parent / "best") if self.dain else ncnn.parent / "best")
+        self.dain_ready = bool(self.dain and self.dain_model.name == "best" and all(
+            (self.dain_model / (stem + ext)).is_file()
+            for stem in ("depthnet", "flownet", "ctxnet", "interpolation") for ext in (".param", ".bin")))
+        vs_root = ROOT / "bin" / "vapoursynth"
+        vs_local = vs_root / ("vspipe.exe" if os.name == "nt" else "vspipe")
+        if os.name == "nt" and not vs_local.is_file():
+            bundled = vs_root / "runtime" / "Scripts" / "vspipe.exe"
+            if bundled.is_file():
+                vs_local = bundled
+        self.vspipe = locate("vspipe", getattr(args, "vspipe", None) or (vs_local if vs_local.is_file() else None))
+        self.vs_plugin = getattr(args, "vs_rife_plugin", None) or vs_root / (
+            "librife_windows_x86-64.dll" if os.name == "nt" else "librife.so")
+        self.vs_model = getattr(args, "vs_rife_model", None) or vs_root / "rife-v4.26_ensembleFalse"
+        self.vs_ready = bool(self.vspipe and self.vs_plugin.is_file() and all(
+            (self.vs_model / name).is_file() for name in ("flownet.param", "flownet.bin")))
         self.latest = self.vulkan426 or self.cuda426
         self.latest_reason = unavailable_reason(self.practical) if not self.cuda426 else (
             "Local files and packages found; CUDA and the model are checked at runtime."
@@ -161,16 +186,22 @@ class App:
         return {"token": self.token, "outDir": str(self.output),
                 "ffmpeg": bool(self.ffmpeg and self.ffprobe), "rife": vulkan, "latest": self.latest,
                 "maxBytes": MAX_BYTES, "logicalCpuCount": self.logical_cpu_count,
-                "factors": list(FACTORS), "maxOutputFps": MAX_OUTPUT_FPS, "maxOutputFrames": MAX_OUTPUT_FRAMES, "defaultModel": ("v426" if self.vulkan426 else "v426cuda" if self.cuda426 else "v46" if vulkan else "v426"),
+                "factors": list(FACTORS), "maxOutputFps": MAX_OUTPUT_FPS, "maxOutputFrames": MAX_OUTPUT_FRAMES, "defaultModel": ("v426" if self.vulkan426 else "v426cuda" if self.cuda426 else "v46" if vulkan else "rifevs" if self.vs_ready else "dain" if self.dain_ready else "v426"),
                 "models": [
-                    {"id": "v46", "label": "RIFE v4.6", "backend": "Vulkan", "factors": list(FACTORS),
+                    {"id": "v46", "label": "RIFE v4.6", "backend": "NCNN / Vulkan", "factors": list(FACTORS),
                      "available": vulkan, "detail": ("Files found; GPU checked when a job starts."
                       if vulkan else "Set up the official Vulkan executable and its RIFE v4.6 model.")},
-                    {"id": "v426", "label": "RIFE v4.26", "backend": "Vulkan", "factors": list(FACTORS),
+                    {"id": "v426", "label": "RIFE v4.26", "backend": "NCNN / Vulkan", "factors": list(FACTORS),
                      "available": self.vulkan426, "detail": ("Compatible Vulkan files found; GPU checked when a job starts."
                      if self.vulkan426 else "Use the TNTwise 20250112 Vulkan build with its matching RIFE v4.26 models.")},
                     {"id": "v426cuda", "label": "RIFE v4.26", "backend": "CUDA / Practical-RIFE", "factors": list(FACTORS),
                      "available": self.cuda426, "detail": self.latest_reason},
+                    {"id": "rifevs", "label": "RIFE v4.26", "backend": "NCNN / VapourSynth",
+                     "factors": list(FACTORS), "available": self.vs_ready, "gpuOnly": True,
+                     "detail": "Requires native VSPipe, IMWRI and the RIFE Vulkan plugin with model 72. See START-HERE.md."},
+                    {"id": "dain", "label": "DAIN (legacy)", "backend": "NCNN / Vulkan",
+                     "factors": list(FACTORS), "available": self.dain_ready, "gpuOnly": True,
+                     "detail": "Requires the upstream DAIN executable and its best model folder. See START-HERE.md."},
                 ]}
 
     def register(self, filename: str, model: str, factor: int, quality: str,
@@ -185,6 +216,12 @@ class App:
             raise QueueFull("RIFE v4.26 Vulkan needs the matching TNTwise binary and model folder. See START-HERE.md.")
         if model == "v426cuda" and not self.cuda426:
             raise QueueFull(self.latest_reason)
+        if model in {"rifevs", "dain"} and gpu == -1:
+            raise QueueFull("This backend requires a Vulkan GPU. Choose Auto or a GPU index.")
+        if model == "rifevs" and not self.vs_ready:
+            raise QueueFull("Set up the RIFE VapourSynth tools in START-HERE.md first.")
+        if model == "dain" and not self.dain_ready:
+            raise QueueFull("Set up the DAIN NCNN executable and its model in START-HERE.md first.")
         if shutil.disk_usage(self.scratch).free < length + MIN_FREE:
             raise QueueFull("The temporary drive is low on space. Set --scratch to a drive with room.")
         with self.lock:
@@ -299,7 +336,7 @@ class App:
             with suppress(OSError):
                 if scratch_estimate is not None and png_bytes * job.factor + MIN_FREE > shutil.disk_usage(job.folder).free:
                     warnings.append("Temporary images may need more free space. Output PNG sizes vary with the frames.")
-            self.change(job, status="interpolating", progress=16, message="Interpolating in RIFE",
+            self.change(job, status="interpolating", progress=16, message=f"Interpolating with {job.model}",
                         frames=0, totalFrames=count, scratchEstimateBytes=scratch_estimate, warnings=warnings)
             phase_started = time.monotonic()
             def processed(done, total, throughput):
@@ -312,6 +349,15 @@ class App:
             if job.model_key == "v426cuda":
                 actual = interpolate_latest(self.practical, decoded, rendered, n, job.factor, job.gpu,
                                             processed, stop, timeout=7200, quality=job.quality)
+            elif job.model_key == "rifevs":
+                actual = interpolate_vs(self.vspipe, self.vs_plugin, self.vs_model, decoded,
+                                        rendered, n, job.factor, fps, job.gpu, threads, processed, stop)
+            elif job.model_key == "dain":
+                dain_threads = threads.split(":")
+                dain_threads[1] = "1"
+                actual = interpolate(Path(self.dain), self.dain_model, decoded, rendered, n,
+                                     job.factor, job.gpu, ":".join(dain_threads), processed, stop,
+                                     timeout=7200, dain=True)
             else:
                 rife_exe, model_dir = (self.rife426, self.model426) if job.model_key == "v426" else (self.rife, self.model)
                 actual = interpolate(Path(rife_exe), model_dir, decoded, rendered, n, job.factor,
@@ -320,7 +366,7 @@ class App:
             if stop():
                 raise InterruptedError
             if actual != count:
-                raise ValueError(f"RIFE produced {actual} frames; expected {count}. No partial export was saved.")
+                raise ValueError(f"The backend produced {actual} frames; expected {count}. No partial export was saved.")
             self.change(job, frames=actual)
             with suppress(OSError):
                 shutil.rmtree(decoded)
@@ -496,7 +542,7 @@ class Handler(BaseHTTPRequestHandler):
                 raise ValueError("Choose a supported video file such as MP4, MOV, or MKV.")
             model, quality, gpu, factor, audio = (get("model", "v46"), get("quality", "balanced"), get("gpu", "auto"),
                                                 get("factor", "2"), get("audio", "1"))
-            if model not in {"v46", "v426", "v426cuda"} or quality not in COLORS or factor not in _FACTOR_TEXT or audio not in {"0", "1"}:
+            if model not in {"v46", "v426", "v426cuda", "rifevs", "dain"} or quality not in COLORS or factor not in _FACTOR_TEXT or audio not in {"0", "1"}:
                 raise ValueError("Choose a valid model, multiplier, and encoding preset.")
             if gpu != "auto" and not re.fullmatch(r"[0-9]|1[0-5]", gpu):
                 raise ValueError("GPU must be Auto or a device index from 0 to 15.")
@@ -541,6 +587,8 @@ def main():
     parser.add_argument("--model-dir426", type=Path)
     parser.add_argument("--ffmpeg", type=Path)
     parser.add_argument("--ffprobe", type=Path)
+    for name in ("dain", "dain-model", "vspipe", "vs-rife-plugin", "vs-rife-model"):
+        parser.add_argument("--" + name, type=Path)
     parser.add_argument("--practical", type=Path, default=ROOT / "Practical-RIFE")
     args = parser.parse_args()
     if not 0 <= args.port <= 65535:
