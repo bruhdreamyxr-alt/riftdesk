@@ -1,7 +1,7 @@
 # RiftDesk Desktop · Windows
 
 1. **Open RiftDesk from the Windows Start menu**, or double-click **RiftDesk.exe** in its installed folder. No terminal or browser opens.
-2. For a manual setup only, extract the full app ZIP to a normal local folder and place the matching `RiftDesk.exe` beside `RiftDesk.pyw`. The EXE is not a standalone installer.
+2. For a fresh Windows download, extract the entire RiftDesk-Windows-EXE.zip, then open RiftDesk.exe from the extracted folder. Keep it beside RiftDesk.pyw; the EXE is not a standalone installer.
 3. If you see **Setup needed**, open **Setup** and click **Get RIFE 4.26**. It downloads about 12.4 MiB from the pinned upstream release, verifies the files, and places them in the app folder. No administrator access or system-wide install.
 4. Choose the included **Samples/RiftDesk Demo 12fps.mp4** or a clip of your own. Start with **RIFE 4.26 Vulkan**, **2×**, **Auto GPU**, and **Fast**. The demo should export at **24 fps**.
 
