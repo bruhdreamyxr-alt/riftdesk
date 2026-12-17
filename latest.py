@@ -1,0 +1,342 @@
+"""Optional 4.26 CUDA adapter. No Torch or model imports in the web process.
+
+The checkout is configured by the local app operator, never by a web upload.
+The model wrapper is Python code: install only the upstream trusted release.
+"""
+
+from __future__ import annotations
+
+from collections import deque
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import suppress
+from functools import lru_cache
+from hashlib import sha256
+from importlib.util import find_spec
+import math
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import threading
+import time
+
+# The 4.26 archive's wrapper may report an earlier API version. Check the actual
+# weights rather than trusting that field, the folder name or the file suffix.
+# See CUDA-SETUP.md for public digest references and trust limitations.
+_SHA256 = "45c7f74156704769dc9f85cfcaf8552e1e926f9399dcfa3a553dee88fac6f53f"
+_SIZE = 24_636_301
+_FILES = ("inference_video.py", "model/loss.py", "model/warplayer.py",
+          "train_log/RIFE_HDv3.py", "train_log/IFNet_HDv3.py", "train_log/flownet.pkl")
+_ERRORS = {
+    "setup": "Check the 4.26 checkout, Python and dependencies in CUDA-SETUP.md.",
+    "cuda": "CUDA is unavailable. Check your NVIDIA driver, CUDA build of PyTorch and GPU selection.",
+    "model": "The Practical-RIFE wrapper or weights did not load correctly. Recheck the official 4.26 files.",
+    "oom": "Not enough GPU memory. Close other GPU apps, use Fast, or try a smaller frame size.",
+    "frames": "A PNG frame could not be read or saved. Check your working folder and free space.",
+    "runtime": "CUDA inference failed. Check your GPU, CUDA installation and model package. If using Fast, try Balanced.",
+}
+
+
+@lru_cache(maxsize=4)
+def _digest(path: Path, mtime_ns: int, ctime_ns: int, size: int) -> str:
+    if size != _SIZE:
+        return ""
+    h = sha256()
+    with path.open("rb") as f:
+        for block in iter(lambda: f.read(1024 * 1024), b""):
+            h.update(block)
+    return h.hexdigest()
+
+
+def unavailable_reason(checkout: Path) -> str:
+    """Static preflight only: an empty string does NOT prove that CUDA works."""
+    try:
+        root = Path(checkout).resolve()
+        for rel in _FILES:
+            p = root / rel
+            if not p.is_file() or p.is_symlink() or not p.resolve().is_relative_to(root):
+                return "Install the official Practical-RIFE checkout and 4.26 model. See CUDA-SETUP.md."
+        model = root / "train_log" / "flownet.pkl"
+        st = model.stat()
+        if _digest(model, st.st_mtime_ns, st.st_ctime_ns, st.st_size) != _SHA256:
+            return "The model does not match the expected 4.26 checkpoint. See CUDA-SETUP.md."
+        if sys.version_info[:2] not in {(3, 10), (3, 11)}:
+            return "Use a Python 3.10 or 3.11 environment for the Practical-RIFE backend."
+        missing = [p for p in ("torch", "torchvision", "numpy", "cv2") if find_spec(p) is None]
+        if missing:
+            return "Missing CUDA dependencies: " + ", ".join(missing) + ". See CUDA-SETUP.md."
+    except (OSError, ValueError, ImportError, RuntimeError):
+        return _ERRORS["setup"]
+    return ""
+
+
+def usable(checkout: Path) -> bool:
+    """Whether a CUDA job may be attempted. Driver and GPU checked at run time."""
+    return not unavailable_reason(checkout)
+
+
+def _path(folder: Path, i: int) -> Path:
+    return folder / f"{i:08d}.png"
+
+
+def _link(source: Path, target: Path) -> None:
+    # Work files are immutable; an original does not need a second PNG encode.
+    try:
+        os.link(source, target)
+    except FileExistsError:
+        raise
+    except OSError:
+        with source.open("rb") as src, target.open("xb") as dst:
+            shutil.copyfileobj(src, dst, 512 * 1024)
+
+
+def _render(source: Path, output: Path, count: int, factor: int, read, predict, write, notify):
+    """One frame of CPU read-ahead; bounded output writes overlap GPU inference."""
+    total = count * factor
+    pending = deque()
+    complete = 0
+
+    def finish():
+        nonlocal complete
+        pending.popleft().result()
+        complete += 1
+        notify(complete, total)
+
+    def submit(fn, *args):
+        if len(pending) >= 3:
+            finish()
+        pending.append(writes.submit(fn, *args))
+
+    with (ThreadPoolExecutor(max_workers=1) as reads,
+          ThreadPoolExecutor(max_workers=2) as writes):
+        left = read(_path(source, 1))
+        future = reads.submit(read, _path(source, 2)) if count >= 2 else None
+        for i in range(1, count):
+            right = future.result()
+            if i + 1 < count:
+                future = reads.submit(read, _path(source, i + 2))
+            base = 1 + (i - 1) * factor
+            submit(_link, _path(source, i), _path(output, base))
+            for k in range(1, factor):
+                image = predict(left, right, k / factor)
+                submit(write, image, _path(output, base + k))
+            left = right
+        # N samples at F fps occupy N/F seconds, not (N-1)/F. Hold the last
+        # original until the end rather than stretching the previous intervals.
+        for k in range(factor):
+            submit(_link, _path(source, count), _path(output, 1 + (count - 1) * factor + k))
+        while pending:
+            finish()
+
+
+def _worker(checkout: Path, source: Path, output: Path, count: int, factor: int,
+            gpu: int, quality: str) -> int:
+    stage = "setup"
+    try:
+        # Recheck the digest in this fresh process before importing model code.
+        if unavailable_reason(checkout):
+            raise ValueError
+        import cv2
+        import numpy as np
+        import torch
+        from torch.nn import functional as F
+
+        cv2.setNumThreads(1)
+        stage = "cuda"
+        if not torch.cuda.is_available() or gpu >= torch.cuda.device_count():
+            raise ValueError
+        torch.cuda.set_device(gpu)
+        device = torch.device("cuda", gpu)
+        torch.set_grad_enabled(False)
+        torch.backends.cudnn.enabled = True
+        torch.backends.cudnn.benchmark = count >= 90
+        stage = "model"
+        sys.path.insert(0, str(checkout))
+        from train_log import RIFE_HDv3
+        if Path(RIFE_HDv3.__file__).resolve() != checkout / "train_log" / "RIFE_HDv3.py":
+            raise ValueError
+        model = RIFE_HDv3.Model()
+        if float(getattr(model, "version", 0)) < 3.9:
+            raise ValueError
+        # Upstream's loader uses strict=False. Confirm it actually populated
+        # every inference parameter, tolerating surplus training-only tensors.
+        checked = []
+        def after_load(module, incompatible):
+            keys = set(dict(module.named_parameters()))
+            checked.append(bool(keys) and not keys.intersection(incompatible.missing_keys))
+        hook = model.flownet.register_load_state_dict_post_hook(after_load)
+        try:
+            model.load_model(str(checkout / "train_log"), -1)
+        finally:
+            hook.remove()
+        if checked != [True]:
+            raise ValueError
+        model.eval()
+        model.device()
+        stage = "runtime"
+        mixed = quality == "fast" and torch.cuda.get_device_capability(gpu)[0] >= 7
+        spec = {}
+
+        def read(path):
+            # Decode via a Python file read so Windows Unicode paths work even
+            # on OpenCV builds whose native imread uses the active ANSI page.
+            img = cv2.imdecode(np.frombuffer(path.read_bytes(), np.uint8), cv2.IMREAD_COLOR)
+            if img is None:
+                raise OSError
+            h, w = img.shape[:2]
+            if not spec:
+                scale = 0.5 if quality == "fast" and max(h, w) >= 2560 else 1.0
+                step = int(128 / scale)
+                spec.update(h=h, w=w, scale=scale, pad=(0, -w % step, 0, -h % step))
+            if (h, w) != (spec["h"], spec["w"]):
+                raise OSError
+            return [cv2.cvtColor(img, cv2.COLOR_BGR2RGB), None]
+
+        def tensor(frame):
+            if frame[1] is None:
+                raw = torch.from_numpy(frame[0]).permute(2, 0, 1).unsqueeze(0)
+                raw = raw.to(device=device, dtype=torch.float32).mul_(1 / 255)
+                frame[1] = F.pad(raw, spec["pad"])
+                frame[0] = None
+            return frame[1]
+
+        def predict(left, right, t):
+            result = model.inference(tensor(left), tensor(right), t, spec["scale"])
+            result = result[0, :, :spec["h"], :spec["w"]]
+            return result.clamp(0, 1).mul(255).round().byte().permute(1, 2, 0).contiguous().cpu().numpy()
+
+        def write(img, path):
+            ok, png = cv2.imencode(".png", cv2.cvtColor(img, cv2.COLOR_RGB2BGR),
+                                  [cv2.IMWRITE_PNG_COMPRESSION, 1])
+            if not ok:
+                raise OSError
+            with path.open("xb") as dst:
+                dst.write(png)
+
+        last = 0.0
+        def notify(n, total):
+            nonlocal last
+            now = time.monotonic()
+            if now - last >= 0.16 or n == total:
+                print(f"RD_FRAME {n}", flush=True)
+                last = now
+
+        with torch.inference_mode(), torch.autocast("cuda", dtype=torch.float16, enabled=mixed):
+            _render(source, output, count, factor, read, predict, write, notify)
+        return 0
+    except Exception as exc:
+        if "out of memory" in str(exc).lower():
+            stage = "oom"
+        elif isinstance(exc, ImportError):
+            stage = "setup"
+        elif isinstance(exc, OSError) and stage == "runtime":
+            stage = "frames"
+        print(f"RD_ERROR {stage}", flush=True)
+        return 1
+
+
+def interpolate_latest(checkout: Path, source_dir: Path, output_dir: Path, frame_count: int,
+                       factor: int, gpu: int | None, progress, cancelled, *,
+                       timeout: float = 7200, quality: str = "balanced") -> int:
+    """Run one isolated CUDA worker, returning the number of completed frames.
+
+    progress(completed, total, measured_output_fps) counts all delivered frames,
+    including originals. Live rate uses recent completed writes; the last rate
+    includes worker startup, inference and PNG writes for the whole operation.
+    The caller owns cleanup of the entire temporary job directory.
+    """
+    if cancelled():
+        raise InterruptedError("Cancelled.")
+    if gpu is None:
+        gpu = 0
+    if (type(frame_count) is not int or frame_count < 2 or type(factor) is not int
+            or factor not in (2, 3, 4) or type(gpu) is not int or not 0 <= gpu <= 63
+            or quality not in {"fast", "balanced", "high"} or not math.isfinite(timeout) or timeout <= 0):
+        raise ValueError("Invalid CUDA interpolation settings.")
+    checkout = Path(checkout).resolve()
+    source, output = Path(source_dir).resolve(), Path(output_dir).resolve()
+    reason = unavailable_reason(checkout)
+    if reason:
+        raise ValueError(reason)
+    if not source.is_dir() or source == output or not _path(source, 1).is_file():
+        raise ValueError("Expected a numbered PNG input sequence.")
+    output.mkdir(exist_ok=True)
+    if any(output.iterdir()):
+        raise ValueError("Choose a fresh, empty temporary output folder.")
+    env = dict(os.environ)
+    env.pop("TORCH_FORCE_NO_WEIGHTS_ONLY_LOAD", None)
+    env["TORCH_FORCE_WEIGHTS_ONLY_LOAD"] = "1"
+    args = [sys.executable, "-I", "-B", "-u", str(Path(__file__).resolve()), "--worker",
+            str(checkout), str(source), str(output), str(frame_count), str(factor), str(gpu), quality]
+    total = frame_count * factor
+    state = {"frames": 0, "error": "runtime"}
+
+    def consume(pipe):
+        with pipe:
+            for line in iter(lambda: pipe.readline(512), b""):
+                words = line.strip().split()
+                if len(words) != 2:
+                    continue
+                if words[0] == b"RD_FRAME" and words[1].isdigit():
+                    state["frames"] = max(state["frames"], min(total, int(words[1])))
+                elif words[0] == b"RD_ERROR":
+                    key = words[1].decode("ascii", "ignore")
+                    if key in _ERRORS:
+                        state["error"] = key
+
+    started = time.monotonic()
+    recent = deque([(started, 0)])
+    proc = subprocess.Popen(args, cwd=checkout, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                            stderr=subprocess.DEVNULL, env=env, shell=False,
+                            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    reader = threading.Thread(target=consume, args=(proc.stdout,), daemon=True)
+    reader.start()
+    try:
+        last = 0
+        while proc.poll() is None:
+            if cancelled():
+                raise InterruptedError("Cancelled.")
+            now = time.monotonic()
+            if now - started > timeout:
+                raise RuntimeError("CUDA interpolation exceeded the time limit.")
+            n = state["frames"]
+            if n > last:
+                recent.append((now, n))
+                while len(recent) > 2 and now - recent[1][0] > 3.0:
+                    recent.popleft()
+                if n < total:
+                    elapsed = max(0.001, now - recent[0][0])
+                    progress(n, total, (n - recent[0][1]) / elapsed)
+                last = n
+            elif now - recent[-1][0] > 180:
+                raise RuntimeError("CUDA stopped producing frames for 3 minutes. Check the GPU and free disk space.")
+            try:
+                proc.wait(timeout=0.12)
+            except subprocess.TimeoutExpired:
+                pass
+    finally:
+        if proc.poll() is None:
+            with suppress(OSError):
+                proc.kill()
+            proc.wait(timeout=5)
+        reader.join(timeout=2)
+    if cancelled():
+        raise InterruptedError("Cancelled.")
+    if proc.returncode or state["frames"] != total:
+        raise RuntimeError(_ERRORS[state["error"]])
+    for i in range(1, total + 1):
+        if i % 128 == 0 and cancelled():
+            raise InterruptedError("Cancelled.")
+        p = _path(output, i)
+        if p.is_symlink() or not p.is_file() or p.stat().st_size < 32:
+            raise RuntimeError(_ERRORS["frames"])
+    progress(total, total, total / max(0.001, time.monotonic() - started))
+    return total
+
+
+if __name__ == "__main__":
+    if len(sys.argv) != 9 or sys.argv[1] != "--worker":
+        raise SystemExit("Launch RiftDesk using its normal launcher.")
+    raise SystemExit(_worker(Path(sys.argv[2]), Path(sys.argv[3]), Path(sys.argv[4]),
+                             int(sys.argv[5]), int(sys.argv[6]), int(sys.argv[7]), sys.argv[8]))

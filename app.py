@@ -1,0 +1,554 @@
+"""RiftDesk: local RIFE interpolation with measured processing throughput."""
+from __future__ import annotations
+
+import argparse
+import base64
+from contextlib import suppress
+from fractions import Fraction
+import hashlib
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
+import math
+import os
+from pathlib import Path
+import queue
+import re
+import secrets
+import shutil
+import sys
+import tempfile
+import threading
+import time
+from urllib.parse import parse_qs, quote, urlsplit
+import webbrowser
+
+from engine import interpolate, vulkan_threads
+from latest import interpolate_latest, usable, unavailable_reason
+from pipeline import probe, decode, encode, system_resources, video_workers
+
+ROOT = Path(__file__).resolve().parent
+MAX_BYTES = 2 * 1024 ** 3
+MAX_ACTIVE, MAX_HISTORY = 6, 40
+ALLOWED_EXT = {".mp4", ".mov", ".m4v", ".mkv", ".webm", ".avi", ".mpg", ".mpeg",
+               ".ts", ".m2ts", ".wmv", ".3gp", ".flv"}
+TERMINAL = {"done", "failed", "cancelled"}
+COLORS = {"fast", "balanced", "high"}
+ROUTE = re.compile(r"/api/jobs/([a-f0-9]{20})/(file|cancel)\Z")
+CONTROL = re.compile(r"[\x00-\x1f\x7f]+")
+UNSAFE_NAME = re.compile(r'[<>:"/\\|?*]')
+MIN_FREE = 512 * 1024 ** 2
+
+
+def clean(s: str) -> str:
+    s = UNSAFE_NAME.sub(" ", CONTROL.sub("", s))
+    s = re.sub(r"\s+", " ", s).strip(" .")[:90].strip(" .")
+    if re.fullmatch(r"(?:CON|PRN|AUX|NUL|COM[0-9]|LPT[0-9])(?:\..*)?", s, re.I):
+        return "Video"
+    return s or "Video"
+
+
+def locate(name: str, override: Path | None = None) -> str | None:
+    if override is not None:
+        return str(override.resolve()) if override.is_file() else None
+    n = name + (".exe" if os.name == "nt" else "")
+    local = ROOT / "bin" / n
+    return str(local) if local.is_file() else shutil.which(n)
+
+
+def model_path(rife: str | None, override: Path | None, label: str = "rife-v4.6") -> Path | None:
+    if override:
+        options = [override]
+    else:
+        options = [ROOT / "models" / label, ROOT / "bin" / label]
+        if rife:
+            options.append(Path(rife).parent / label)
+    for p in options:
+        if (p.is_dir() and p.name == label
+                and (p / "flownet.param").is_file() and (p / "flownet.bin").is_file()):
+            return p.resolve()
+    return None
+
+
+def rate(v) -> Fraction:
+    f = Fraction(str(v))
+    if not (0 < f <= 480):
+        raise ValueError("This source frame rate is unsupported.")
+    return f
+
+
+def clean_error(e) -> str:
+    return CONTROL.sub(" ", str(e)).strip()[:350] or "The job could not be completed."
+
+
+class QueueFull(ValueError):
+    pass
+
+
+class Job:
+    def __init__(self, filename: str, model: str, factor: int, quality: str, gpu: int | None,
+                 audio: bool, scratch: Path) -> None:
+        self.id = secrets.token_hex(10)
+        self.name = clean(Path(filename).stem)
+        self.model_key = model
+        self.model = {"v46": "RIFE v4.6 · Vulkan", "v426": "RIFE v4.26 · Vulkan",
+                      "v426cuda": "RIFE v4.26 · CUDA"}[model]
+        self.factor, self.quality, self.gpu, self.audio = factor, quality, gpu, audio
+        self.tmp = tempfile.TemporaryDirectory(prefix="riftdesk-", dir=scratch)
+        self.folder = Path(self.tmp.name)
+        self.input = self.folder / ("source" + Path(filename).suffix.lower())
+        self.cancel = threading.Event()
+        self.status, self.progress, self.message = "queued", 0, "Receiving local video"
+        self.sourceFps = self.targetFps = self.processingFps = self.eta = None
+        self.sourceRate = self.targetRate = None
+        self.frames = self.totalFrames = 0
+        self.warnings: list[str] = []
+        self.output: Path | None = None
+        self.encoder: str | None = None
+        self.cpuThreads: dict[str, int] = {}
+        self.availableRamMiB: int | None = None
+        self.stageSeconds: dict[str, float] = {}
+        self.vulkanThreads: str | None = None
+        self.scratchEstimateBytes: int | None = None
+        self.started: float | None = None
+        self.ended: float | None = None
+
+    def public(self) -> dict:
+        keys = ("id", "name", "status", "progress", "message", "sourceFps", "targetFps",
+                "processingFps", "eta", "frames", "totalFrames", "model", "quality",
+                "factor", "sourceRate", "targetRate", "warnings", "encoder", "cpuThreads",
+                "availableRamMiB", "stageSeconds", "vulkanThreads", "scratchEstimateBytes")
+        result = {k: getattr(self, k) for k in keys}
+        result["output"] = self.output.name if self.output else None
+        result["elapsed"] = round((self.ended or time.monotonic()) - self.started, 1) if self.started else 0
+        return result
+
+
+class App:
+    def __init__(self, args):
+        self.output, self.scratch = args.output.resolve(), args.scratch.resolve()
+        self.logical_cpu_count, _ = system_resources()
+        self.output.mkdir(parents=True, exist_ok=True)
+        self.scratch.mkdir(parents=True, exist_ok=True)
+        self.ffmpeg = locate("ffmpeg", args.ffmpeg)
+        self.ffprobe = locate("ffprobe", args.ffprobe)
+        if args.ffmpeg and not args.ffprobe:
+            near = Path(self.ffmpeg or "").with_name("ffprobe.exe" if os.name == "nt" else "ffprobe") if self.ffmpeg else None
+            if near and near.is_file():
+                self.ffprobe = str(near)
+        self.rife = locate("rife-ncnn-vulkan", args.rife)
+        self.model = model_path(self.rife, args.model_dir)
+        known_fork = ROOT / "bin" / "vulkan426" / ("rife-ncnn-vulkan.exe" if os.name == "nt" else "rife-ncnn-vulkan")
+        self.rife426 = locate("rife-ncnn-vulkan", args.rife426 or known_fork)
+        self.model426 = model_path(self.rife426, args.model_dir426, "rife-v4.26")
+        self.vulkan426 = bool(self.rife426 and self.model426)
+        self.practical = args.practical.resolve()
+        self.cuda426 = bool(usable(self.practical))
+        self.latest = self.vulkan426 or self.cuda426
+        self.latest_reason = unavailable_reason(self.practical) if not self.cuda426 else (
+            "Local files and packages found; CUDA and the model are checked at runtime."
+        )
+        self.token = secrets.token_urlsafe(32)
+        self.lock = threading.RLock()
+        self.jobs: dict[str, Job] = {}
+        self.ready: queue.Queue[Job | None] = queue.Queue()
+        self.worker = threading.Thread(target=self.loop, daemon=True, name="RiftDesk worker")
+        self.worker.start()
+
+    def config(self):
+        vulkan = bool(self.rife and self.model)
+        return {"token": self.token, "outDir": str(self.output),
+                "ffmpeg": bool(self.ffmpeg and self.ffprobe), "rife": vulkan, "latest": self.latest,
+                "maxBytes": MAX_BYTES, "logicalCpuCount": self.logical_cpu_count, "defaultModel": ("v426" if self.vulkan426 else "v426cuda" if self.cuda426 else "v46" if vulkan else "v426"),
+                "models": [
+                    {"id": "v46", "label": "RIFE v4.6", "backend": "Vulkan",
+                     "available": vulkan, "detail": ("Files found; GPU checked when a job starts."
+                      if vulkan else "Set up the official Vulkan executable and its RIFE v4.6 model.")},
+                    {"id": "v426", "label": "RIFE v4.26", "backend": "Vulkan",
+                     "available": self.vulkan426, "detail": ("Compatible Vulkan files found; GPU checked when a job starts."
+                     if self.vulkan426 else "Use the TNTwise 20250112 Vulkan build with its matching RIFE v4.26 models.")},
+                    {"id": "v426cuda", "label": "RIFE v4.26", "backend": "CUDA / Practical-RIFE",
+                     "available": self.cuda426, "detail": self.latest_reason},
+                ]}
+
+    def register(self, filename: str, model: str, factor: int, quality: str,
+                 gpu: int | None, audio: bool, length: int) -> Job:
+        if not self.ffmpeg or not self.ffprobe:
+            raise QueueFull("FFmpeg and ffprobe are required. Follow START-HERE.md, then restart.")
+        if model == "v46" and not (self.rife and self.model):
+            raise QueueFull("RIFE v4.6 Vulkan isn't set up. See START-HERE.md.")
+        if model == "v426" and not self.vulkan426:
+            raise QueueFull("RIFE v4.26 Vulkan needs the matching TNTwise binary and model folder. See START-HERE.md.")
+        if model == "v426cuda" and not self.cuda426:
+            raise QueueFull(self.latest_reason)
+        if shutil.disk_usage(self.scratch).free < length + MIN_FREE:
+            raise QueueFull("The temporary drive is low on space. Set --scratch to a drive with room.")
+        with self.lock:
+            if sum(j.status not in TERMINAL for j in self.jobs.values()) >= MAX_ACTIVE:
+                raise QueueFull("Six items are active. Wait for one to finish or cancel one.")
+            while len(self.jobs) >= MAX_HISTORY:
+                key = next((k for k, j in self.jobs.items() if j.status in TERMINAL), None)
+                if key is None:
+                    break
+                del self.jobs[key]
+            job = Job(filename, model, factor, quality, gpu, audio, self.scratch)
+            self.jobs[job.id] = job
+            return job
+
+    def change(self, job, **state):
+        with self.lock:
+            for k, v in state.items():
+                setattr(job, k, v)
+
+    def abandon(self, job):
+        with self.lock:
+            self.jobs.pop(job.id, None)
+        with suppress(OSError):
+            job.tmp.cleanup()
+
+    def loop(self):
+        while True:
+            job = self.ready.get()
+            if job is None:
+                return
+            try:
+                self.perform(job)
+            finally:
+                self.ready.task_done()
+
+    def stage(self, job, stage, offset, span, message):
+        self.change(job, status=stage, progress=offset, message=message, eta=None)
+        def update(percent):
+            if isinstance(percent, (int, float)) and math.isfinite(percent):
+                value = round(offset + min(100, max(0, percent)) * span / 100, 1)
+                self.change(job, progress=value)
+        return update
+
+    def perform(self, job):
+        cancelled = job.cancel.is_set
+        low_space = False
+        next_disk = 0.0
+        phases: dict[str, float] = {}
+        check_output_drive = False
+        def stage_done(name, started):
+            phases[name] = round(time.monotonic() - started, 3)
+            self.change(job, stageSeconds=dict(phases))
+
+        def stop():
+            nonlocal low_space, next_disk
+            if cancelled():
+                return True
+            now = time.monotonic()
+            if now >= next_disk:
+                next_disk = now + 2
+                try:
+                    low_space = shutil.disk_usage(job.folder).free < MIN_FREE or (
+                        check_output_drive and shutil.disk_usage(self.output).free < MIN_FREE)
+                except OSError:
+                    low_space = False
+            return low_space
+
+        try:
+            if cancelled():
+                raise InterruptedError
+            self.change(job, status="probing", progress=1, message="Reading source video", started=time.monotonic())
+            phase_started = time.monotonic()
+            info = dict(probe(self.ffprobe, job.input, cancelled=stop))
+            stage_done("probe", phase_started)
+            fps = rate(info["fps"])
+            final_fps = fps * job.factor
+            if final_fps > 480:
+                raise ValueError("Output would exceed 480 FPS. Choose a lower multiplier.")
+            info["audio_enabled"] = job.audio
+            info["max_frames"] = 60_000 // job.factor
+            width, height = int(info["width"]), int(info["height"])
+            if width * height > 4096 * 4096:
+                raise ValueError("This build supports up to 16.7 megapixels per frame.")
+            cpus, avail_mib = system_resources()
+            workers = video_workers(width, height, cpus, avail_mib)
+            info["cpu_threads"] = workers
+            available_bytes = None if avail_mib is None else avail_mib * 1024 ** 2
+            threads = (None if job.model_key == "v426cuda" else
+                       vulkan_threads(width, height, job.gpu, cpus=cpus, available_bytes=available_bytes))
+            self.change(job, sourceFps=round(float(fps), 3), targetFps=round(float(final_fps), 3),
+                        sourceRate=str(fps), targetRate=str(final_fps), vulkanThreads=threads,
+                        cpuThreads=workers, availableRamMiB=avail_mib,
+                        warnings=[str(x)[:180] for x in info.get("warnings", [])[:4]])
+            decoded, rendered = job.folder / "decoded", job.folder / "rendered"
+            decoded.mkdir(); rendered.mkdir()
+            decode_progress = self.stage(job, "decoding", 3, 13, "Preparing source frames")
+            phase_started = time.monotonic()
+            n = decode(self.ffmpeg, job.input, decoded, info, job.quality, decode_progress, stop)
+            stage_done("decode", phase_started)
+            if stop():
+                raise InterruptedError
+            if n < 2 or n * job.factor > 60_000:
+                raise ValueError("Use a clip with at least two frames and at most 60,000 output frames. Split longer clips.")
+            count = n * job.factor
+            png_bytes = info.get("decoded_png_bytes", 0)
+            scratch_estimate = png_bytes * (job.factor + 1) if png_bytes else None
+            warnings = list(job.warnings)
+            with suppress(OSError):
+                if scratch_estimate is not None and png_bytes * job.factor + MIN_FREE > shutil.disk_usage(job.folder).free:
+                    warnings.append("Temporary images may need more free space. Output PNG sizes vary with the frames.")
+            self.change(job, status="interpolating", progress=16, message="Interpolating in RIFE",
+                        frames=0, totalFrames=count, scratchEstimateBytes=scratch_estimate, warnings=warnings)
+            phase_started = time.monotonic()
+            def processed(done, total, throughput):
+                done = max(0, min(count, int(done)))
+                measured = (round(float(throughput), 2) if isinstance(throughput, (int, float))
+                            and math.isfinite(throughput) and throughput > 0 else None)
+                eta = round((count - done) / measured, 1) if measured else None
+                self.change(job, frames=done, totalFrames=count, processingFps=measured, eta=eta,
+                            progress=round(16 + done * 68 / count, 1))
+            if job.model_key == "v426cuda":
+                actual = interpolate_latest(self.practical, decoded, rendered, n, job.factor, job.gpu,
+                                            processed, stop, timeout=7200, quality=job.quality)
+            else:
+                rife_exe, model_dir = (self.rife426, self.model426) if job.model_key == "v426" else (self.rife, self.model)
+                actual = interpolate(Path(rife_exe), model_dir, decoded, rendered, n, job.factor,
+                                     job.gpu, threads, processed, stop, timeout=7200)
+            stage_done("interpolate", phase_started)
+            if stop():
+                raise InterruptedError
+            if actual != count:
+                raise ValueError(f"RIFE produced {actual} frames; expected {count}. No partial export was saved.")
+            self.change(job, frames=actual)
+            with suppress(OSError):
+                shutil.rmtree(decoded)
+            target = self.output / f"{job.name} - {float(final_fps):.3f}".rstrip("0").rstrip(".")
+            target = target.with_name(target.name + f"fps [{job.id[:10]}].mp4")
+            enc_progress = self.stage(job, "encoding", 84, 15, "Writing MP4" + (" with source audio" if job.audio and info.get("has_audio") else " without audio"))
+            phase_started = time.monotonic()
+            check_output_drive = True
+            next_disk = 0.0
+            encode(self.ffmpeg, job.input, rendered, target, info, job.factor, job.quality,
+                   actual, enc_progress, stop)
+            stage_done("encode", phase_started)
+            enc = info.get("encoder_used")
+            message = ("Export complete · AMD AMF" if enc == "h264_amf" else
+                       "Export complete · software H.264 fallback" if info.get("encoder_fallback") else "Export complete")
+            self.change(job, status="done", progress=100, message=message, eta=None, output=target, encoder=enc)
+        except InterruptedError:
+            if low_space and not cancelled():
+                self.change(job, status="failed", progress=None, eta=None,
+                            message="The temporary or export drive ran low on space. Try a shorter clip or another drive.")
+            else:
+                self.change(job, status="cancelled", progress=None, eta=None, message="Cancelled")
+        except (ValueError, RuntimeError, TimeoutError) as e:
+            self.change(job, status="failed", progress=None, eta=None, message=clean_error(e))
+        except OSError:
+            self.change(job, status="failed", progress=None, eta=None,
+                        message="Could not read or save the files. Check drive space, paths, and write permissions.")
+        except Exception as e:
+            print(f"RiftDesk {job.id} failed with {type(e).__name__}", file=sys.stderr)
+            self.change(job, status="failed", progress=None, eta=None,
+                        message="The job stopped unexpectedly. Check the video and installed tools.")
+        finally:
+            self.change(job, ended=time.monotonic())
+            with suppress(OSError):
+                job.tmp.cleanup()
+
+    def shutdown(self):
+        with self.lock:
+            for job in self.jobs.values():
+                if job.status not in TERMINAL:
+                    job.cancel.set()
+        self.ready.put(None)
+        self.worker.join(6)
+
+
+class Server(ThreadingHTTPServer):
+    daemon_threads = True
+    allow_reuse_address = False
+    def __init__(self, port, app):
+        self.app = app
+        page = (ROOT / "index.html").read_text(encoding="utf-8")
+        self.page = page.encode("utf-8")
+        def hashes(tag):
+            chunks = re.findall(r"<" + tag + r"(?:\s[^>]*)?>([\s\S]*?)</" + tag + ">", page, re.I)
+            return " ".join("'sha256-" + base64.b64encode(hashlib.sha256(c.encode()).digest()).decode() + "'" for c in chunks)
+        self.csp = ("default-src 'none'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; "
+                    "form-action 'self'; connect-src 'self'; img-src 'self' data: blob:; media-src 'self' blob:; "
+                    f"script-src 'self' {hashes('script')}; style-src 'self' {hashes('style')};")
+        super().__init__(("127.0.0.1", port), Handler)
+        self.host_port = f"127.0.0.1:{self.server_port}"
+        self.origin = "http://" + self.host_port
+
+    def get_request(self):
+        conn, addr = super().get_request()
+        conn.settimeout(30)
+        return conn, addr
+
+
+class Handler(BaseHTTPRequestHandler):
+    server: Server
+    server_version = "RiftDesk/1"
+    sys_version = ""
+
+    def log_message(self, *args):
+        pass
+
+    def safe(self, write=False):
+        origin = self.headers.get("Origin")
+        if self.headers.get_all("Host") != [self.server.host_port] or (
+                origin and origin != self.server.origin) or self.headers.get("Sec-Fetch-Site") == "cross-site":
+            self.json(403, {"error": "Open RiftDesk at its local address."})
+            return False
+        if write and not secrets.compare_digest(self.headers.get("X-App-Token", "").encode(),
+                                                 self.server.app.token.encode()):
+            self.json(403, {"error": "Refresh RiftDesk before adding or cancelling a job."})
+            return False
+        return True
+
+    def headers_for(self, status, kind, n, extra=None):
+        self.send_response(status)
+        self.send_header("Content-Type", kind)
+        self.send_header("Content-Length", str(n))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Content-Security-Policy", self.server.csp)
+        self.send_header("Referrer-Policy", "no-referrer")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("X-Frame-Options", "DENY")
+        if extra:
+            for k, v in extra.items():
+                self.send_header(k, v)
+        self.end_headers()
+
+    def send_bytes(self, status, kind, data):
+        with suppress(OSError):
+            self.headers_for(status, kind, len(data))
+            self.wfile.write(data)
+
+    def json(self, status, payload):
+        self.send_bytes(status, "application/json; charset=utf-8", json.dumps(payload, allow_nan=False).encode())
+
+    def do_GET(self):
+        if not self.safe():
+            return
+        app = self.server.app
+        path = self.path.partition("?")[0]
+        if path in {"/", "/index.html"}:
+            self.send_bytes(200, "text/html; charset=utf-8", self.server.page)
+        elif path == "/api/config":
+            self.json(200, app.config())
+        elif path == "/api/jobs":
+            with app.lock:
+                jobs = [j.public() for j in reversed(app.jobs.values())]
+            self.json(200, {"jobs": jobs})
+        elif (r := ROUTE.fullmatch(path)) and r[2] == "file":
+            with app.lock:
+                job = app.jobs.get(r[1])
+                output = job.output if job and job.status == "done" else None
+            try:
+                f = output.open("rb") if output else None
+            except OSError:
+                f = None
+            if not f:
+                self.json(404, {"error": "No finished output was found."})
+                return
+            with f, suppress(OSError):
+                self.headers_for(200, "video/mp4", os.fstat(f.fileno()).st_size,
+                                 {"Content-Disposition": "attachment; filename*=UTF-8''" + quote(output.name, safe="")})
+                shutil.copyfileobj(f, self.wfile, 256 * 1024)
+        else:
+            self.json(404, {"error": "Not found."})
+
+    def length(self):
+        values = self.headers.get_all("Content-Length")
+        if self.headers.get("Transfer-Encoding") or not values or len(values) != 1 or not re.fullmatch(r"\d{1,10}", values[0]):
+            raise ValueError("The input must have a known size.")
+        n = int(values[0])
+        if not 0 < n <= MAX_BYTES:
+            raise ValueError("Choose a nonempty video up to 2 GiB.")
+        return n
+
+    def do_POST(self):
+        if not self.safe(write=True):
+            return
+        app = self.server.app
+        try:
+            loc = urlsplit(self.path)
+            if (r := ROUTE.fullmatch(loc.path)) and r[2] == "cancel":
+                with app.lock:
+                    j = app.jobs.get(r[1])
+                    if not j:
+                        self.json(404, {"error": "Job not found."}); return
+                    if j.status not in TERMINAL:
+                        j.cancel.set()
+                        j.message = "Cancelling…"
+                self.json(200, {"id": r[1]})
+                return
+            if loc.path != "/api/upload":
+                self.json(404, {"error": "Not found."}); return
+            q = parse_qs(loc.query, max_num_fields=12, keep_blank_values=True)
+            def get(name, default): return q.get(name, [default])[0]
+            filename = Path(get("name", "").replace("\\", "/")).name
+            if Path(filename).suffix.lower() not in ALLOWED_EXT or CONTROL.search(filename):
+                raise ValueError("Choose a supported video file such as MP4, MOV, or MKV.")
+            model, quality, gpu, factor, audio = (get("model", "v46"), get("quality", "balanced"), get("gpu", "auto"),
+                                                get("factor", "2"), get("audio", "1"))
+            if model not in {"v46", "v426", "v426cuda"} or quality not in COLORS or factor not in {"2", "3", "4"} or audio not in {"0", "1"}:
+                raise ValueError("Choose a valid model, multiplier, and encoding preset.")
+            if gpu != "auto" and not re.fullmatch(r"[0-9]|1[0-5]", gpu):
+                raise ValueError("GPU must be Auto or a device index from 0 to 15.")
+            length = self.length()
+            job = app.register(filename, model, int(factor), quality, None if gpu == "auto" else int(gpu), audio == "1", length)
+            try:
+                remaining = length
+                with job.input.open("xb") as dest:
+                    while remaining:
+                        if job.cancel.is_set():
+                            raise InterruptedError
+                        chunk = self.rfile.read(min(remaining, 256 * 1024))
+                        if not chunk:
+                            raise ValueError("The local transfer ended early. Try the file again.")
+                        dest.write(chunk)
+                        remaining -= len(chunk)
+            except (OSError, ValueError, InterruptedError):
+                app.abandon(job)
+                raise
+            app.change(job, message="Waiting in queue")
+            app.ready.put(job)
+            self.json(201, {"id": job.id})
+        except QueueFull as e:
+            self.json(409, {"error": clean_error(e)})
+        except InterruptedError:
+            self.json(409, {"error": "Import cancelled."})
+        except ValueError as e:
+            self.json(400, {"error": clean_error(e)})
+        except OSError:
+            self.json(400, {"error": "The import stopped. Check the file and free disk space."})
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--no-browser", action="store_true")
+    parser.add_argument("--port", type=int, default=0)
+    parser.add_argument("--output", type=Path, default=Path.home() / "Downloads" / "RiftDesk")
+    parser.add_argument("--scratch", type=Path, default=Path(tempfile.gettempdir()))
+    parser.add_argument("--rife", type=Path)
+    parser.add_argument("--model-dir", type=Path)
+    parser.add_argument("--rife426", type=Path)
+    parser.add_argument("--model-dir426", type=Path)
+    parser.add_argument("--ffmpeg", type=Path)
+    parser.add_argument("--ffprobe", type=Path)
+    parser.add_argument("--practical", type=Path, default=ROOT / "Practical-RIFE")
+    args = parser.parse_args()
+    if not 0 <= args.port <= 65535:
+        parser.error("port must be between 0 and 65535")
+    app = App(args)
+    try:
+        with Server(args.port, app) as server:
+            print(server.origin, flush=True)
+            if not args.no_browser:
+                threading.Thread(target=webbrowser.open, args=(server.origin,), daemon=True).start()
+            try:
+                server.serve_forever(0.25)
+            except KeyboardInterrupt:
+                pass
+    finally:
+        app.shutdown()
+
+
+if __name__ == "__main__":
+    main()

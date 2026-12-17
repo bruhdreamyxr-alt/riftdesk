@@ -1,0 +1,453 @@
+"""Local, CFR-normalized video stages for RiftDesk. Python 3.10+, FFmpeg 6+."""
+from __future__ import annotations
+
+from fractions import Fraction
+import json
+import math
+import os
+from pathlib import Path
+import re
+import subprocess
+import tempfile
+import threading
+import time
+
+# Never let FFmpeg follow network URLs, image lists, playlists or concat manifests.
+_VIDEO_INPUT = [
+    "-protocol_whitelist", "file", "-format_whitelist",
+    "asf,avi,flv,matroska,webm,mov,mp4,m4a,3gp,3g2,mj2,mpeg,mpegts,mpegvideo,mxf,ogg",
+    "-max_streams", "64",
+]
+_PIXELS = 4096 * 4096
+_PROFILES = {"fast": ("superfast", "20"), "balanced": ("veryfast", "18"), "high": ("medium", "16")}
+_FLAGS = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+_FILE = re.compile(r"([0-9]{8})\.png\Z", re.ASCII)
+_MIB = 1024 ** 2
+
+
+def system_resources() -> tuple[int, int | None]:
+    """Current process CPU availability and available physical system RAM, not VRAM."""
+    count = (getattr(os, "process_cpu_count", lambda: None)() or os.cpu_count() or 2)
+    if hasattr(os, "sched_getaffinity"):
+        try:
+            count = len(os.sched_getaffinity(0)) or count
+        except OSError:
+            pass
+    if os.name == "nt":
+        import ctypes
+        from ctypes import wintypes
+
+        class Status(ctypes.Structure):
+            _fields_ = [("length", wintypes.DWORD), ("load", wintypes.DWORD)] + [
+                (name, ctypes.c_uint64) for name in ("physical", "available_physical",
+                    "page", "available_page", "virtual", "available_virtual", "extended")]
+
+        kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+        try:
+            kernel.GetCurrentProcess.argtypes = ()
+            kernel.GetCurrentProcess.restype = wintypes.HANDLE
+            mask, system_mask = ctypes.c_size_t(), ctypes.c_size_t()
+            kernel.GetProcessAffinityMask.argtypes = (wintypes.HANDLE,
+                ctypes.POINTER(ctypes.c_size_t), ctypes.POINTER(ctypes.c_size_t))
+            kernel.GetProcessAffinityMask.restype = wintypes.BOOL
+            if kernel.GetProcessAffinityMask(kernel.GetCurrentProcess(),
+                                               ctypes.byref(mask), ctypes.byref(system_mask)) and mask.value:
+                count = min(count, mask.value.bit_count())
+        except (OSError, AttributeError):
+            pass
+        stat = Status()
+        stat.length = ctypes.sizeof(stat)
+        try:
+            kernel.GlobalMemoryStatusEx.argtypes = (ctypes.POINTER(Status),)
+            kernel.GlobalMemoryStatusEx.restype = wintypes.BOOL
+            if kernel.GlobalMemoryStatusEx(ctypes.byref(stat)):
+                return count, stat.available_physical // _MIB
+        except (OSError, AttributeError):
+            pass
+        return count, None
+
+    try:
+        with Path("/proc/meminfo").open() as f:
+            raw = f.read(8192)
+        found = re.search(r"^MemAvailable:\s+([0-9]+) kB", raw, re.MULTILINE)
+        available = int(found[1]) // 1024 if found else None
+        try:
+            group = Path("/sys/fs/cgroup")
+            maximum = (group / "memory.max").read_text().strip()
+            if maximum != "max":
+                current = int((group / "memory.current").read_text())
+                effective = max(0, int(maximum) - current) // _MIB
+                available = min(available, effective) if available is not None else effective
+        except (OSError, ValueError):
+            pass
+        return count, available
+    except OSError:
+        return count, None
+
+
+def video_workers(width: int, height: int, cpus: int, available_mib: int | None) -> dict[str, int]:
+    """Bound each concurrent FFmpeg worker pool; never assume all RAM is ours."""
+    cpus = max(1, cpus)
+    pixels = max(1, width * height)
+    # Encoding is normally the largest CPU stage. Give it most of the worker
+    # budget, while capping parallel prefetch/filters and every individual pool.
+    # FFmpeg coordinates them in its own threads; this is not an affinity mask.
+    filters = max(1, min(3, cpus // 4))
+    read = max(1, min(4, cpus // 3))
+    write = max(1, min(8, cpus - 1))
+    # Estimate buffered frame capacity conservatively; buffers include decoder
+    # references, RGB conversion, output packets and an x264 lookahead.
+    ram = available_mib if available_mib is not None else 4096
+    estimated_pool = max(32 * _MIB, min(720 * _MIB, ram * _MIB // 18))
+    frame_cost = max(4 * _MIB, pixels * 12)
+    pressure = max(1, estimated_pool // frame_cost)
+    if pixels > 1920 * 1080 or ram < 4096:
+        filters, read = min(filters, max(1, pressure // 2)), min(read, max(1, pressure // 2))
+        write = min(write, max(1, pressure))
+    return {"decodeRead": read, "decodeWrite": write, "encodeRead": read,
+            "encodeWrite": write, "filters": filters}
+
+
+def _workers(info: dict) -> dict[str, int]:
+    if "cpu_threads" not in info:
+        cpus, ram = system_resources()
+        info["cpu_threads"] = video_workers(info["width"], info["height"], cpus, ram)
+    return info["cpu_threads"]
+
+
+def _number(value, fallback=0.0):
+    try:
+        n = float(value)
+        return n if math.isfinite(n) else fallback
+    except (ValueError, TypeError, OverflowError):
+        return fallback
+
+
+def _ratio(value):
+    try:
+        return Fraction(str(value).replace(":", "/"))
+    except (ValueError, TypeError, ZeroDivisionError, OverflowError):
+        return Fraction(0)
+
+
+def _rate(rate):
+    if not 1 <= rate <= 480:
+        raise ValueError("The video frame rate must be between 1 and 480 FPS.")
+    return rate.limit_denominator(100_000)
+
+
+def _local(file):
+    p = Path(file).absolute()
+    if os.name == "nt" and (p.drive.startswith("\\\\") or ":" in str(p)[2:]):
+        raise ValueError("Use a local drive instead of a network or device path.")
+    if p.is_symlink():
+        raise ValueError("Use a regular file or directory, not a symbolic link.")
+    return p
+
+
+def _duration(stream):
+    exact = _ratio(stream.get("duration_ts")) * _ratio(stream.get("time_base"))
+    return float(exact) if exact > 0 else _number(stream.get("duration"))
+
+
+def probe(ffprobe: str, source: Path, cancelled=lambda: False) -> dict:
+    """Inspect a local source. The decoded PNG count, not probe metadata, is authoritative."""
+    _cancel(cancelled)
+    src = _local(source)
+    if not src.is_file() or not src.stat().st_size:
+        raise ValueError("Choose a nonempty local video.")
+    columns = ("stream=index,codec_type,codec_name,width,height,r_frame_rate,avg_frame_rate,"
+               "time_base,start_time,nb_frames,duration,duration_ts,pix_fmt,sample_aspect_ratio,"
+               "color_transfer,field_order:stream_disposition=attached_pic:"
+               "stream_side_data=rotation:format=duration,start_time")
+    args = [str(ffprobe), "-hide_banner", "-v", "error", *_VIDEO_INPUT,
+            "-max_pixels", str(_PIXELS), "-threads", "1", "-show_entries", columns, "-of", "json", str(src)]
+    try:
+        with subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                              stderr=subprocess.DEVNULL, creationflags=_FLAGS) as proc:
+            deadline = time.monotonic() + 40
+            try:
+                while True:
+                    _cancel(cancelled)
+                    if time.monotonic() >= deadline:
+                        raise ValueError("Video inspection took too long.")
+                    try:
+                        raw, _ = proc.communicate(timeout=.15)
+                        break
+                    except subprocess.TimeoutExpired:
+                        continue
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+                    proc.wait()
+            if proc.returncode or len(raw) > 256 * 1024:
+                raise ValueError("Invalid probe output.")
+            meta = json.loads(raw)
+    except InterruptedError:
+        raise
+    except (ValueError, OSError) as exc:
+        if isinstance(exc, FileNotFoundError):
+            raise ValueError("FFprobe wasn't found. Put it alongside FFmpeg.") from None
+        raise ValueError("FFprobe couldn't read this video. Use a complete, self-contained video file.") from None
+    _cancel(cancelled)
+    streams = meta.get("streams", [])
+    video = next((s for s in streams if s.get("codec_type") == "video"
+                  and not s.get("disposition", {}).get("attached_pic")), None)
+    audio = next((s for s in streams if s.get("codec_type") == "audio"), None)
+    if video is None:
+        raise ValueError("The file contains no video track.")
+    width, height = int(video.get("width", 0)), int(video.get("height", 0))
+    if min(width, height) < 2 or max(width, height) > 16384 or width * height > _PIXELS:
+        raise ValueError("Use a video with up to 16.7 megapixels per frame.")
+    sar = _ratio(video.get("sample_aspect_ratio"))
+    if not Fraction(1, 100) <= sar <= 100:
+        sar = Fraction(1)
+    rotation = next((_number(s["rotation"]) for s in video.get("side_data_list", []) if "rotation" in s), 0)
+    if round(rotation) % 180 == 90:
+        width, height, sar = height, width, 1 / sar
+    average, base = _ratio(video.get("avg_frame_rate")), _ratio(video.get("r_frame_rate"))
+    rate = _rate(average if 1 <= average <= 480 else base)
+    # A mismatch is a hint, not a conclusive test. Always use PTS-based sampling.
+    irregular = bool(average > 0 and base > 0 and abs(base / average - 1) > Fraction(1, 1000))
+    container = meta.get("format", {})
+    origin = _number(container.get("start_time"))
+    video_start = _number(video.get("start_time"), origin)
+    audio_start = _number((audio or {}).get("start_time"), origin)
+    duration = _duration(video)
+    if duration <= 0:
+        duration = _number(container.get("duration")) - max(0, video_start - origin)
+    if duration <= 0:
+        duration = _number(video.get("nb_frames")) / float(rate)
+    if not 0 < duration <= 86400:
+        raise ValueError("The video needs a known, finite duration. Try saving it as MP4 first.")
+    hdr = video.get("color_transfer") in {"smpte2084", "arib-std-b67"}
+    interlaced = video.get("field_order") in {"bb", "bt", "tt", "tb"}
+    warnings = []
+    if irregular:
+        warnings.append("Possible variable frame rate: frames are sampled by their timestamps at a constant rate.")
+    if interlaced:
+        warnings.append("The interlaced input will be deinterlaced before interpolation.")
+    if hdr:
+        warnings.append("HDR is not supported. Tone-map to SDR before importing this clip.")
+    pix_fmt = str(video.get("pix_fmt", ""))
+    if not hdr and (re.search(r"(?:p|gray)(?:9|10|12|14|16)(?:le|be)", pix_fmt)
+                    or pix_fmt.startswith(("p010", "p012", "p016", "rgb48", "rgba64", "bgr48", "bgra64"))):
+        warnings.append("This RIFE workflow converts the video to 8-bit SDR for interpolation.")
+    if pix_fmt.startswith(("yuva", "gbrap", "rgba", "bgra", "argb", "abgr", "ya")):
+        warnings.append("The H.264 export does not retain a transparency channel.")
+    if width % 2 or height % 2:
+        warnings.append("Odd dimensions are padded to even sizes for H.264.")
+    return {
+        "width": width, "height": height, "fps": f"{rate.numerator}/{rate.denominator}",
+        "duration": duration, "estimated_frames": max(1, round(duration * float(rate))),
+        "video_index": int(video["index"]), "has_audio": audio is not None,
+        "audio_index": int(audio["index"]) if audio else None,
+        "audio_codec": (audio or {}).get("codec_name", ""), "audio_duration": _duration(audio or {}),
+        "video_offset": video_start - origin, "audio_offset": audio_start - video_start,
+        "sar": str(sar), "vfr": irregular, "hdr": hdr, "interlaced": interlaced, "warnings": warnings,
+    }
+
+
+def _cancel(cancelled):
+    if cancelled():
+        raise InterruptedError("Cancelled.")
+
+
+class _ProcessFailure(ValueError):
+    """An FFmpeg codec or input failure, not a cancellation or timeout."""
+
+
+def _try_amf(quality):
+    return quality == "fast" and os.name == "nt"
+
+
+def _run(ffmpeg, args, estimate, progress, cancelled, cwd, stage):
+    """Track real completed FFmpeg frames. Bound log memory; never relay raw paths."""
+    _cancel(cancelled)
+    progress(None)
+    command = [str(ffmpeg), "-nostdin", "-hide_banner", "-v", "error", "-xerror",
+               "-nostats", "-stats_period", "0.25", "-progress", "pipe:1", "-n", *args]
+    try:
+        proc = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                stderr=subprocess.PIPE, cwd=cwd, creationflags=_FLAGS)
+    except OSError:
+        raise ValueError("Could not start FFmpeg. Check the executable and its location.") from None
+    state = {"frames": 0, "reason": ""}
+    def read_progress():
+        for line in iter(lambda: proc.stdout.readline(4096), b""):
+            if line.startswith(b"frame="):
+                number = line[6:].strip()
+                if number.isdigit() and len(number) < 12:
+                    state["frames"] = int(number)
+    def read_errors():
+        for line in iter(lambda: proc.stderr.readline(4096), b""):
+            if b"No space left" in line:
+                state["reason"] = "The drive ran out of space. Try a shorter clip or a larger drive."
+            elif b"Unknown encoder" in line or b"Encoder not found" in line:
+                state["reason"] = "Use an FFmpeg build with the PNG, libx264 and AAC encoders."
+            elif b"out of memory" in line.lower() or b"Cannot allocate memory" in line:
+                state["reason"] = "FFmpeg ran out of memory. Try a smaller video."
+    threads = []
+    with proc:
+        try:
+            for method in (read_progress, read_errors):
+                t = threading.Thread(target=method, daemon=True)
+                t.start()
+                threads.append(t)
+            last = 0
+            last_tick = time.monotonic()
+            while proc.poll() is None:
+                _cancel(cancelled)
+                now = time.monotonic()
+                frame = state["frames"]
+                if frame > last:
+                    last = frame
+                    last_tick = now
+                    progress(min(99.9, 100.0 * frame / max(1, estimate)))
+                if now - last_tick > 300:
+                    raise ValueError(f"FFmpeg stopped responding while {stage}. Try a shorter or different clip.")
+                try:
+                    proc.wait(timeout=.15)
+                except subprocess.TimeoutExpired:
+                    pass
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait()
+            for t in threads:
+                t.join()
+    _cancel(cancelled)
+    if proc.returncode != 0:
+        if state["reason"] and "encoder" not in state["reason"]:
+            raise ValueError(state["reason"])
+        raise _ProcessFailure(state["reason"] or f"FFmpeg failed while {stage}. Check the file and available disk space.")
+    return state["frames"]
+
+
+def _count(folder, cancelled, *, sizes=False):
+    count = high = bytes_used = 0
+    with os.scandir(folder) as files:
+        for item in files:
+            found = _FILE.fullmatch(item.name)
+            if not found or not item.is_file(follow_symlinks=False) or int(found[1]) < 1:
+                raise ValueError("The frame folder contains unexpected files.")
+            if not count % 256:
+                _cancel(cancelled)
+            count += 1
+            high = max(high, int(found[1]))
+            if sizes:
+                bytes_used += item.stat(follow_symlinks=False).st_size
+    if count != high:
+        raise ValueError("Some numbered frames are missing. No partial video was saved.")
+    return (count, bytes_used) if sizes else count
+
+
+def decode(ffmpeg: str, source: Path, frames_dir: Path, info: dict, quality: str, progress, cancelled) -> int:
+    """Decode one-based RGB PNGs into the caller's empty, disposable directory."""
+    _cancel(cancelled)
+    if quality not in _PROFILES:
+        raise ValueError("Choose a supported quality preset.")
+    if info.get("hdr"):
+        raise ValueError("HDR is not supported. Tone-map the video to SDR first.")
+    src, folder = _local(source), _local(frames_dir)
+    if not src.is_file() or not folder.is_dir() or any(folder.iterdir()):
+        raise ValueError("Decoding needs a local source and a new empty frame folder.")
+    rate = _rate(_ratio(info["fps"]))
+    limit = min(30_000, max(2, int(info.get("max_frames", 30_000))))
+    estimate = int(info["estimated_frames"])
+    if estimate > limit + 1:
+        raise ValueError(f"This export would exceed the frame limit. Use a clip of about {limit / float(rate):.1f} seconds or less.")
+    filters = ["setpts=PTS-STARTPTS"]
+    if info.get("interlaced"):
+        filters.append("bwdif=mode=send_frame:parity=auto:deint=all")
+    filters += [f"fps=fps={rate.numerator}/{rate.denominator}:start_time=0:round=near", "format=rgb24"]
+    workers = _workers(info)
+    args = ["-filter_threads", str(workers["filters"]), *_VIDEO_INPUT, "-max_pixels", str(_PIXELS),
+            "-threads", str(workers["decodeRead"]), "-i", str(src),
+            "-map", f"0:{int(info['video_index'])}", "-an", "-sn", "-dn", "-map_metadata", "-1",
+            "-vf", ",".join(filters), "-fps_mode", "passthrough", "-frames:v", str(limit + 1),
+            "-c:v", "png", "-threads", str(workers["decodeWrite"]), "-pred", "none", "-compression_level", "1",
+            "-start_number", "1", "-f", "image2", "%08d.png"]
+    written = _run(ffmpeg, args, estimate, progress, cancelled, folder, "decoding the video")
+    count, info["decoded_png_bytes"] = _count(folder, cancelled, sizes=True)
+    if count > limit:
+        raise ValueError("Too many decoded frames. Split the clip into smaller sections.")
+    if count < 2 or count != written:
+        raise ValueError("Could not extract at least two consistent video frames.")
+    _cancel(cancelled)
+    progress(100.0)
+    return count
+
+
+def encode(ffmpeg: str, source: Path, output_dir: Path, target: Path, info: dict, factor: int,
+           quality: str, frame_count: int, progress, cancelled) -> None:
+    """Publish a complete MP4 with one video and, if enabled, the first audio stream."""
+    _cancel(cancelled)
+    src, folder, target = _local(source), _local(output_dir), _local(target)
+    if target.suffix.lower() != ".mp4" or not target.parent.is_dir():
+        raise ValueError("Choose a writable local MP4 destination.")
+    if os.path.lexists(target):
+        raise FileExistsError("The destination already exists.")
+    if not src.is_file() or not folder.is_dir() or factor not in (2, 3, 4) or quality not in _PROFILES:
+        raise ValueError("Invalid source, frame folder, multiplier or quality.")
+    if not 2 * factor <= frame_count <= 60_000 or frame_count % factor or _count(folder, cancelled) != frame_count:
+        raise ValueError("The generated frames are incomplete or out of sequence. Nothing was exported.")
+    rate = _rate(_ratio(info["fps"]) * factor)
+    length = float(Fraction(frame_count) / rate)
+    workers = _workers(info)
+    command = ["-filter_threads", str(workers["filters"]),
+               "-protocol_whitelist", "file", "-f", "image2", "-pattern_type", "sequence",
+               "-framerate", f"{rate.numerator}/{rate.denominator}", "-start_number", "1",
+               "-start_number_range", "1", "-threads", str(workers["encodeRead"]), "-max_pixels", str(_PIXELS),
+               "-i", "%08d.png"]
+    use_audio = bool(info.get("audio_enabled", True) and info.get("has_audio"))
+    if use_audio:
+        command += ["-itsoffset", f"{-info['video_offset']:.9f}", *_VIDEO_INPUT,
+                    "-max_pixels", str(_PIXELS), "-threads", "1", "-vn", "-sn", "-dn", "-i", str(src)]
+    command += ["-map", "0:v:0", "-map_metadata", "-1", "-map_chapters", "-1", "-sn", "-dn"]
+    if use_audio:
+        command += ["-map", f"1:{int(info['audio_index'])}"]
+        if (info.get("audio_codec") == "aac" and abs(info["audio_offset"]) < .001 and
+                0 < info["audio_duration"] <= length + .001):
+            command += ["-c:a", "copy"]
+        else:
+            command += ["-af", f"aresample=async=1:first_pts=0,atrim=end={length:.9f}",
+                        "-c:a", "aac", "-b:a", "192k"]
+    else:
+        command += ["-an"]
+    sar = _ratio(info["sar"])
+    preset, crf = _PROFILES[quality]
+    vf = f"pad=ceil(iw/2)*2:ceil(ih/2)*2:0:0,setsar={sar.numerator}/{sar.denominator}:max=10000,format=yuv420p"
+    command += ["-vf", vf, "-fps_mode", "passthrough"]
+    encoders = [("libx264", ["-preset", preset, "-crf", crf, "-threads:v", str(workers["encodeWrite"])])]
+    if _try_amf(quality):
+        # Try the real render, not just an encoder-list check. Missing GPUs/drivers,
+        # unsupported dimensions or unsupported rates fall back before publication.
+        encoders.insert(0, ("h264_amf", ["-quality", "speed", "-rc", "cqp", "-qp_i", "19", "-qp_p", "21"]))
+    tail = ["-pix_fmt", "yuv420p",
+            "-video_track_timescale", str(rate.numerator * max(1, 1000 // rate.numerator)),
+            "-movflags", "+faststart", "-t", f"{length:.9f}", "-f", "mp4"]
+    with tempfile.TemporaryDirectory(prefix=".rift-", dir=target.parent) as tmp:
+        info["encoder_fallback"] = False
+        for encoder, options in encoders:
+            _cancel(cancelled)
+            staged = Path(tmp) / (encoder + ".mp4")
+            args = [*command, "-c:v", encoder, *options, *tail, str(staged)]
+            try:
+                written = _run(ffmpeg, args, frame_count, progress, cancelled, folder, "encoding MP4")
+                if written != frame_count or not staged.is_file() or not staged.stat().st_size:
+                    raise _ProcessFailure("Not all output frames could be encoded. No partial file was published.")
+                info["encoder_used"] = encoder
+                break
+            except _ProcessFailure:
+                if encoder != "h264_amf":
+                    raise
+                _cancel(cancelled)
+                staged.unlink(missing_ok=True)
+                info["encoder_fallback"] = True
+        _cancel(cancelled)
+        if os.name == "nt":
+            os.rename(staged, target)
+        else:
+            os.link(staged, target)
+    progress(100.0)

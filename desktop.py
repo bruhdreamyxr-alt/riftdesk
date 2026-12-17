@@ -1,0 +1,1102 @@
+"""Native RiftDesk desktop application; no browser, server or extra UI dependency."""
+from __future__ import annotations
+
+import argparse
+from contextlib import suppress
+import math
+from importlib.util import find_spec
+import os
+from pathlib import Path
+import queue
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import tkinter as tk
+from tkinter import filedialog, messagebox, ttk
+
+from app import ALLOWED_EXT, CONTROL, MAX_ACTIVE, MAX_BYTES, ROOT, TERMINAL, App, clean_error
+
+BG, PANEL, CARD, BORDER = "#111319", "#1b1f28", "#222734", "#373f50"
+TEXT, MUTED, ACCENT, INK = "#f4f6fb", "#b8c0ce", "#ffbd5b", "#241503"
+GOOD, WARN, BAD = "#99e4b8", "#ffd28f", "#ffada4"
+FONT, MONO = ("Segoe UI", 10), ("Cascadia Mono", 12)
+STATUS = {
+    "queued": "Queued", "probing": "Analyzing", "decoding": "Decoding",
+    "interpolating": "Interpolating", "encoding": "Encoding", "done": "Complete",
+    "failed": "Failed", "cancelled": "Cancelled",
+}
+
+
+def parse_args(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--output", type=Path, default=Path.home() / "Downloads" / "RiftDesk")
+    parser.add_argument("--scratch", type=Path, default=Path(tempfile.gettempdir()))
+    for name in ("ffmpeg", "ffprobe", "rife", "rife426", "model-dir", "model-dir426"):
+        parser.add_argument("--" + name, type=Path)
+    parser.add_argument("--practical", type=Path, default=ROOT / "Practical-RIFE")
+    parser.add_argument("--smoke-test", action="store_true", help="Run a local staging test without opening a window")
+    parser.add_argument("--smoke-ui", action="store_true", help="Create the native window and close it after startup")
+    return parser.parse_args(argv)
+
+
+def fps(value):
+    return (f"{value:.3f}".rstrip("0").rstrip(".")
+            if isinstance(value, (int, float)) and math.isfinite(value) and value > 0 else "—")
+
+
+def clock(value):
+    if not isinstance(value, (int, float)) or not math.isfinite(value) or value < 0:
+        return "—"
+    hours, left = divmod(round(value), 3600)
+    minutes, seconds = divmod(left, 60)
+    return ((f"{hours}:" if hours else "") + f"{minutes:02d}:{seconds:02d}")
+
+
+def video_size(path: Path) -> int:
+    if path.suffix.lower() not in ALLOWED_EXT or CONTROL.search(path.name):
+        raise ValueError("Choose a supported video such as MP4, MOV, or MKV.")
+    if not path.is_file():
+        raise ValueError("The source file was moved or is no longer available.")
+    n = path.stat().st_size
+    if not 0 < n <= MAX_BYTES:
+        raise ValueError("Choose a nonempty video up to 2 GiB.")
+    return n
+
+
+def stage_local(path, job, length, callback, cancelled=None):
+    with path.open("rb") as source, job.input.open("xb") as dest:
+        if os.fstat(source.fileno()).st_size != length:
+            raise ValueError("The source changed while importing. Try adding it again.")
+        remaining, updated = length, 0.0
+        while remaining:
+            if job.cancel.is_set() or (cancelled and cancelled()):
+                raise InterruptedError("Import cancelled.")
+            part = source.read(min(remaining, 1024 * 1024))
+            if not part:
+                raise ValueError("The source ended early. Try adding it again.")
+            dest.write(part)
+            remaining -= len(part)
+            now = time.monotonic()
+            if now - updated >= .25:
+                callback(100 * (length - remaining) / length)
+                updated = now
+        if job.cancel.is_set() or (cancelled and cancelled()):
+            raise InterruptedError("Import cancelled.")
+        if source.read(1) or os.fstat(source.fileno()).st_size != length:
+            raise ValueError("The source changed while importing. Try adding it again.")
+
+
+def open_path(path: Path):
+    if not path.exists():
+        raise ValueError("This file or folder no longer exists.")
+    if os.name == "nt":
+        os.startfile(str(path))
+    else:
+        command = "open" if sys.platform == "darwin" else "xdg-open"
+        subprocess.Popen([command, str(path)], stdin=subprocess.DEVNULL,
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+class SystemMeter:
+    """Whole-system counters, not attribution to the RiftDesk process tree."""
+    def __init__(self):
+        self.next_read = 0.0
+        self.previous = None
+        self.cpu = self.ram = None
+
+    def read(self):
+        now = time.monotonic()
+        if now < self.next_read:
+            return self.cpu, self.ram
+        self.next_read = now + 1.2
+        try:
+            if os.name == "nt":
+                import ctypes
+                from ctypes import wintypes
+                class Mem(ctypes.Structure):
+                    _fields_ = [("size", wintypes.DWORD), ("load", wintypes.DWORD)] + [
+                        (name, ctypes.c_ulonglong) for name in
+                        ("total", "avail", "page", "availpage", "virtual", "availvirtual", "extended")]
+                kernel = ctypes.windll.kernel32
+                m = Mem()
+                m.size = ctypes.sizeof(m)
+                if kernel.GlobalMemoryStatusEx(ctypes.byref(m)):
+                    self.ram = m.avail / (1024 ** 3)
+                times = [wintypes.FILETIME() for _ in range(3)]
+                if kernel.GetSystemTimes(*(ctypes.byref(t) for t in times)):
+                    idle, kern, used = [(t.dwHighDateTime << 32) + t.dwLowDateTime for t in times]
+                    self.update(idle, kern + used)
+            elif sys.platform.startswith("linux"):
+                with open("/proc/meminfo", encoding="ascii") as mem:
+                    for line in mem:
+                        if line.startswith("MemAvailable:"):
+                            self.ram = int(line.split()[1]) / 1024 ** 2
+                            break
+                with open("/proc/stat", encoding="ascii") as cpu:
+                    line = [int(x) for x in cpu.readline().split()[1:9]]
+                self.update(line[3] + line[4], sum(line))
+        except (OSError, RuntimeError, ValueError, IndexError, AttributeError):
+            pass
+        return self.cpu, self.ram
+
+    def update(self, idle, total):
+        if self.previous and total > self.previous[1] and idle >= self.previous[0]:
+            used = 1 - (idle - self.previous[0]) / (total - self.previous[1])
+            self.cpu = round(100 * min(1, max(0, used)))
+        self.previous = idle, total
+
+
+class Desktop:
+    def __init__(self, root, args, app):
+        self.root, self.args, self.app = root, args, app
+        self.events = queue.SimpleQueue()
+        self.stop_import = threading.Event()
+        self.importer = None
+        self.import_job = None
+        self.modelbox = None
+        self.meter = SystemMeter()
+        self.setup_worker = None
+        self.installing = False
+        self.update_operation = None
+        self.stop_setup = threading.Event()
+        self.closing = False
+        self.selected = []
+        self.follow = True
+        self.trace = []
+        self.trace_key = None
+        self.monitor_job = None
+        self.models = {}
+        self.last_rows = None
+        self.notice = tk.StringVar()
+        self.preset = tk.StringVar(value="Fast")
+        self.factor = tk.StringVar(value="2×")
+        self.gpu = tk.StringVar(value="Auto")
+        self.audio = tk.BooleanVar(value=True)
+        self.model = tk.StringVar()
+        self.filter = tk.StringVar(value="All jobs")
+        self.path_label = tk.StringVar()
+        root.title("RiftDesk · Frame interpolation")
+        root.configure(bg=BG)
+        sw, sh = root.winfo_screenwidth(), root.winfo_screenheight()
+        root.geometry(f"{min(1050, max(850, sw-100))}x{min(710, max(550, sh-105))}")
+        root.minsize(850, 550)
+        root.option_add("*Font", "{Segoe UI} 10")
+        root.protocol("WM_DELETE_WINDOW", self.close)
+        root.bind("<Control-o>", lambda _e: self.pick_clips())
+        root.bind("<Control-Return>", lambda _e: self.submit())
+        root.bind("<F1>", lambda _e: self.setup())
+        root.bind("<Escape>", self.escape_cancel)
+        self.styles()
+        self.build()
+        self.scan()
+        self.tick()
+
+    def styles(self):
+        style = ttk.Style(self.root)
+        style.theme_use("clam")
+        for name, fg, bg in (("TButton", TEXT, CARD), ("Accent.TButton", INK, ACCENT),
+                             ("Stop.TButton", BAD, "#422b32")):
+            style.configure(name, background=bg, foreground=fg, bordercolor=BORDER,
+                            darkcolor=BORDER, lightcolor=BORDER, focuscolor=ACCENT,
+                            padding=(9, 4), font=("Segoe UI Semibold", 10))
+            style.map(name, background=[("disabled", BORDER), ("active", "#ffe0a2" if name.startswith("Accent") else
+                                "#633a43" if name.startswith("Stop") else "#354159")],
+                      foreground=[("disabled", MUTED)])
+        style.configure("TCombobox", fieldbackground=CARD, background=CARD,
+                        foreground=TEXT, arrowcolor=TEXT, bordercolor=BORDER, padding=5)
+        style.map("TCombobox", fieldbackground=[("readonly", CARD)], foreground=[("readonly", TEXT)],
+                  selectbackground=[("readonly", CARD)], selectforeground=[("readonly", TEXT)])
+        self.root.option_add("*TCombobox*Listbox.background", CARD)
+        self.root.option_add("*TCombobox*Listbox.foreground", TEXT)
+        self.root.option_add("*TCombobox*Listbox.selectBackground", BORDER)
+        self.root.option_add("*TCombobox*Listbox.selectForeground", TEXT)
+        style.configure("Treeview", background=PANEL, fieldbackground=PANEL,
+                        foreground=TEXT, bordercolor=BORDER, rowheight=25, font=FONT)
+        style.map("Treeview", background=[("selected", "#333e55")], foreground=[("selected", TEXT)])
+        style.configure("Treeview.Heading", background=CARD, foreground=TEXT,
+                        bordercolor=BORDER, padding=(7, 3), font=("Segoe UI Semibold", 9))
+        style.configure("Render.Horizontal.TProgressbar", background=ACCENT,
+                        lightcolor=ACCENT, darkcolor=ACCENT, troughcolor=CARD, bordercolor=CARD, thickness=7)
+        style.configure("TCheckbutton", background=PANEL, foreground=TEXT, indicatorcolor=BG)
+        style.map("TCheckbutton", background=[("active", PANEL)], indicatorcolor=[("selected", ACCENT)])
+
+    def label(self, parent, text="", font=FONT, tone=TEXT, **kwargs):
+        return tk.Label(parent, text=text, font=font, fg=tone,
+                        bg=parent.cget("bg"), anchor="w", **kwargs)
+
+    def box(self, parent, bg=PANEL):
+        return tk.Frame(parent, bg=bg, highlightbackground=BORDER, highlightthickness=1)
+
+    def action(self, parent, text, command, primary=False):
+        return ttk.Button(parent, text=text, command=command,
+                          style="Accent.TButton" if primary else "TButton")
+
+    def build(self):
+        head = tk.Frame(self.root, bg=BG)
+        head.pack(fill="x", padx=20, pady=(8, 8))
+        mark = tk.Label(head, text="R", bg=ACCENT, fg=INK, font=("Segoe UI Semibold", 16),
+                        width=2, height=1)
+        mark.pack(side="left", padx=(0, 11))
+        brand = tk.Frame(head, bg=BG)
+        brand.pack(side="left", fill="y")
+        self.label(brand, "RiftDesk", ("Segoe UI Semibold", 18)).pack(anchor="w")
+
+        self.action(head, "Setup", self.setup).pack(side="right", padx=(7, 0))
+        self.action(head, "Settings", self.advanced).pack(side="right", padx=(7, 0))
+        self.ready_label = self.label(head, "Checking tools…", FONT, WARN)
+        self.ready_label.pack(side="right", padx=(9, 4))
+
+        layout = tk.Frame(self.root, bg=BG)
+        layout.pack(expand=True, fill="both", padx=20, pady=(0, 8))
+
+        render = self.box(layout)
+        render.pack(fill="x")
+        top = tk.Frame(render, bg=PANEL)
+        top.pack(fill="x", padx=14, pady=(7, 4))
+        self.pick = self.action(top, "Add videos…", self.pick_clips)
+        self.pick.pack(side="left")
+        # Buttons on the right reserve space before the filename spans the rest.
+        self.go = self.action(top, "Start render", self.submit, True)
+        self.go.pack(side="right")
+        self.factorbox = ttk.Combobox(top, textvariable=self.factor, values=("2×", "3×", "4×"),
+                                      state="readonly", width=3)
+        self.factorbox.pack(side="right", padx=(4, 8))
+        self.label(top, "Output", font=("Segoe UI Semibold", 9), tone=MUTED).pack(side="right")
+        self.clip_label = self.label(top, "Choose one or more videos", tone=MUTED,
+                                     font=("Segoe UI", 10), justify="left")
+        self.clip_label.pack(side="left", fill="x", expand=True, padx=10)
+        top.bind("<Configure>", lambda ev: self.clip_label.configure(wraplength=max(120, ev.width - 414)))
+        self.factorbox.bind("<<ComboboxSelected>>", lambda _event: self.control_state())
+        save = tk.Frame(render, bg=PANEL)
+        save.pack(fill="x", padx=14, pady=(0, 6))
+        self.dest = self.action(save, "Change folder…", self.pick_output)
+        self.dest.pack(side="right")
+        self.model_label = self.label(save, "", tone=MUTED, font=("Segoe UI", 9))
+        self.model_label.pack(side="left", padx=(2, 13))
+        self.label(save, textvariable=self.path_label, font=("Segoe UI", 9), tone=MUTED).pack(
+            side="left", fill="x", expand=True)
+
+        monitor = self.box(layout)
+        monitor.pack(fill="x", pady=(8, 0))
+        title = tk.Frame(monitor, bg=PANEL)
+        title.pack(fill="x", padx=14, pady=(6, 4))
+        self.label(title, "Current render", ("Segoe UI Semibold", 15)).pack(side="left")
+        self.phase = self.label(title, "Idle", ("Segoe UI Semibold", 10), ACCENT)
+        self.phase.pack(side="left", padx=12)
+        self.cancel_active_button = ttk.Button(title, text="Cancel active", style="Stop.TButton",
+                                                command=self.cancel_active)
+        self.cancel_active_button.pack(side="right")
+        self.cancel_import_button = self.action(title, "Cancel file import", self.cancel_import)
+        self.cancel_import_button.pack(side="right", padx=(0, 7))
+        self.cancel_import_button.pack_forget()
+
+        chart = tk.Frame(monitor, bg=PANEL)
+        chart.pack(fill="x", padx=14, pady=(1, 5))
+        stats = tk.Frame(chart, bg=PANEL)
+        stats.pack(side="left", fill="x")
+        big = tk.Frame(stats, bg=PANEL, padx=0)
+        big.grid(row=0, column=0, sticky="w", padx=(0, 22))
+        self.speed_head = self.label(big, "Processing FPS", ("Segoe UI Semibold", 9), MUTED)
+        self.speed_head.pack(anchor="w")
+        self.speed = self.label(big, "—", ("Segoe UI Semibold", 21))
+        self.speed.pack(anchor="w")
+        self.small_stats = {}
+        for i, caption in enumerate(("Source FPS", "Output FPS", "Elapsed", "RIFE ETA"), start=1):
+            cell = tk.Frame(stats, bg=PANEL)
+            cell.grid(row=0, column=i, sticky="w", padx=(0, 14))
+            self.label(cell, caption, tone=MUTED, font=("Segoe UI", 9)).pack(anchor="w")
+            self.small_stats[caption] = self.label(cell, "—", font=MONO)
+            self.small_stats[caption].pack(anchor="w", pady=(5, 0))
+        self.canvas = tk.Canvas(chart, bg=PANEL, borderwidth=0, highlightthickness=0, width=110, height=46)
+        self.canvas.pack(side="right", fill="both", expand=True, padx=(7, 0))
+        self.canvas.bind("<Configure>", lambda _e: self.paint_chart())
+
+        self.progress = ttk.Progressbar(monitor, maximum=100, style="Render.Horizontal.TProgressbar")
+        self.progress.pack(fill="x", padx=14, pady=(0, 6))
+        self.message = self.label(monitor, "Add videos to get started.", font=("Segoe UI", 9),
+                                  tone=TEXT, wraplength=690, justify="left")
+        self.message.pack(fill="x", padx=14)
+        monitor.bind("<Configure>", lambda ev: self.message.configure(wraplength=max(270, ev.width - 32)))
+        self.resources = self.label(monitor, "GPU inference · CPU preparation and export", font=("Segoe UI", 9), tone=MUTED)
+        self.resources.pack(fill="x", padx=14, pady=(3, 6))
+
+        queue_box = self.box(layout)
+        queue_box.pack(fill="both", expand=True, pady=(8, 0))
+        bar = tk.Frame(queue_box, bg=PANEL)
+        bar.pack(fill="x", padx=13, pady=(5, 5))
+        self.queue_title = self.label(bar, "Render queue", ("Segoe UI Semibold", 13))
+        self.queue_title.pack(side="left")
+        filterbox = ttk.Combobox(bar, textvariable=self.filter, state="readonly", width=10,
+                                 values=("All jobs", "In progress", "Completed", "Failed", "Cancelled"))
+        filterbox.pack(side="right")
+        filterbox.bind("<<ComboboxSelected>>", lambda _e: self.refresh())
+        self.cancel_queue_button = self.action(bar, "Cancel queue…", self.cancel_all)
+        self.cancel_queue_button.pack(side="right", padx=7)
+        listing = tk.Frame(queue_box, bg=PANEL)
+        listing.pack(fill="both", expand=True, padx=13)
+        self.tree = ttk.Treeview(listing, columns=("name", "stage", "source", "out"), show="headings", height=3)
+        self.tree.pack(side="left", fill="both", expand=True)
+        scrollbar = ttk.Scrollbar(listing, command=self.tree.yview)
+        scrollbar.pack(side="right", fill="y")
+        self.tree.configure(yscrollcommand=scrollbar.set)
+        for col, caption, width, minimum in (("name", "Video", 260, 140), ("stage", "Status", 135, 95),
+                                             ("source", "Source FPS", 95, 70), ("out", "Output FPS", 95, 70)):
+            self.tree.heading(col, text=caption)
+            self.tree.column(col, width=width, minwidth=minimum, stretch=col in {"name", "stage"},
+                             anchor="w" if col in {"name", "stage"} else "center")
+        self.tree.bind("<<TreeviewSelect>>", self.tree_selection)
+        self.tree.bind("<Double-1>", lambda _e: self.open_result())
+        self.tree.tag_configure("done", foreground=GOOD)
+        self.tree.tag_configure("failed", foreground=BAD)
+        actions = tk.Frame(queue_box, bg=PANEL)
+        actions.pack(side="bottom", before=listing, fill="x", padx=13, pady=5)
+        self.action(actions, "Output folder", self.open_output).pack(side="right")
+        self.result_button = self.action(actions, "Open video", self.open_result)
+        self.result_button.pack(side="right", padx=7)
+        self.cancel_button = self.action(actions, "Cancel selected", self.cancel_selected)
+        self.cancel_button.pack(side="left")
+        self.label(actions, textvariable=self.notice, tone=MUTED, font=("Segoe UI", 9)).pack(
+            side="left", fill="x", expand=True, padx=10)
+
+    def advanced(self):
+        old = getattr(self, "advanced_window", None)
+        if old and old.winfo_exists():
+            old.lift()
+            old.focus_set()
+            return
+        w = self.advanced_window = tk.Toplevel(self.root)
+        w.title("RiftDesk · Settings")
+        w.geometry("560x402")
+        w.minsize(520, 380)
+        w.configure(bg=PANEL, padx=17, pady=13)
+        w.transient(self.root)
+        w.bind("<Escape>", lambda _event: w.destroy())
+        self.label(w, "Render settings", ("Segoe UI Semibold", 17)).pack(anchor="w", pady=(0, 10))
+        for name, var, values in (
+            ("Interpolation model", self.model, tuple(self.models)),
+            ("Encoding preset", self.preset, ("Fast", "Balanced", "High")),
+            ("GPU index", self.gpu, ("Auto",) + tuple(str(i) for i in range(16))),
+        ):
+            self.label(w, name, ("Segoe UI Semibold", 10)).pack(fill="x")
+            select = ttk.Combobox(w, textvariable=var, values=values, state="readonly")
+            select.pack(fill="x", pady=(4, 11))
+            select.bind("<<ComboboxSelected>>", lambda _event: self.control_state())
+            if var is self.model:
+                self.modelbox = select
+        ttk.Checkbutton(w, text="Keep source audio", variable=self.audio).pack(anchor="w", pady=(0, 11))
+        self.label(w, "The GPU creates new frames. FFmpeg uses the CPU for preparation, "
+                   "and exports with CPU H.264 or available hardware acceleration. "
+                   "System RAM usage and scratch-disk activity vary by clip.",
+                   tone=MUTED, justify="left", wraplength=500).pack(fill="x")
+        self.action(w, "Done", w.destroy, True).pack(anchor="e", pady=(12, 0))
+
+    def scan(self):
+        state = self.app.config()
+        self.tool_state = state
+        preferred = next((m["id"] for title, m in self.models.items()
+                          if title == self.model.get() and m["available"]), state["defaultModel"])
+        self.models = {f'{m["label"]} · {m["backend"]}' + ("" if m["available"] else " (setup)"): m
+                       for m in state["models"]}
+        chosen = next((s for s, m in self.models.items() if m["id"] == preferred and m["available"]), None)
+        selection = (chosen or next((s for s, m in self.models.items() if m["available"]), None)
+                     or next((s for s, m in self.models.items() if m["id"] == preferred), None)
+                     or next(iter(self.models), ""))
+        if self.modelbox and self.modelbox.winfo_exists():
+            self.modelbox.configure(values=tuple(self.models))
+        self.model.set(selection)
+        self.path_label.set(self.short_path(self.app.output))
+        self.control_state()
+
+    @staticmethod
+    def short_path(p):
+        text = str(p)
+        return text if len(text) <= 69 else text[:20] + "…" + text[-47:]
+
+    def is_importing(self):
+        return bool(self.importer and self.importer.is_alive())
+
+    def control_state(self):
+        model = self.models.get(self.model.get(), {})
+        missing = not self.tool_state.get("ffmpeg") or not model.get("available")
+        self.ready_label.configure(text="Setup needed" if missing else "Tools found",
+                                   fg=WARN if missing else GOOD)
+        self.model_label.configure(text=(model.get("label", "No model") + " · " + self.preset.get()))
+        importing = self.is_importing()
+        self.go.configure(state="disabled" if missing or importing or self.setup_worker or self.closing else "normal",
+                          text="Importing…" if importing else "Queue " + str(len(self.selected)) + " renders"
+                          if len(self.selected) > 1 else "Start render")
+        self.pick.configure(state="disabled" if importing or self.closing else "normal")
+        self.dest.configure(state="disabled" if importing or self.closing else "normal")
+
+    def pick_clips(self):
+        if self.closing or self.is_importing():
+            return
+        files = filedialog.askopenfilenames(parent=self.root, title="Choose source videos",
+            filetypes=[("Supported videos", tuple("*" + s for s in sorted(ALLOWED_EXT))), ("All files", "*")])
+        if not files:
+            return
+        self.selected = list(dict.fromkeys(map(Path, files)))
+        text = self.selected[0].name if len(self.selected) == 1 else f"{len(self.selected)} videos selected"
+        self.clip_label.configure(text=text[:90], fg=TEXT)
+        self.notice.set("")
+        self.control_state()
+
+    def pick_output(self):
+        if self.closing or self.is_importing():
+            return
+        folder = filedialog.askdirectory(parent=self.root, title="Choose where to save exports",
+                                         initialdir=str(self.app.output), mustexist=True)
+        if not folder:
+            return
+        try:
+            path = Path(folder).resolve(strict=True)
+            if not path.is_dir():
+                raise ValueError("Choose a folder, not a file.")
+            with self.app.lock:
+                self.app.output = path
+            self.args.output = path
+            self.path_label.set(self.short_path(path))
+            self.notice.set("Future exports will use the selected folder.")
+        except (OSError, ValueError) as exc:
+            messagebox.showerror("Save folder", clean_error(exc), parent=self.root)
+
+    def submit(self):
+        if self.go.instate(["disabled"]):
+            return
+        if not self.selected:
+            self.pick_clips()
+            if not self.selected:
+                return
+        with self.app.lock:
+            room = MAX_ACTIVE - sum(j.status not in TERMINAL for j in self.app.jobs.values())
+        if len(self.selected) > room:
+            self.notice.set("The queue has no room." if room == 0 else f"Choose at most {room} more videos.")
+            return
+        try:
+            scope = [(p, video_size(p)) for p in self.selected]
+        except (ValueError, OSError) as exc:
+            self.notice.set(clean_error(exc))
+            return
+        args = (self.models[self.model.get()]["id"], int(self.factor.get()[0]),
+                self.preset.get().lower(), None if self.gpu.get() == "Auto" else int(self.gpu.get()),
+                self.audio.get())
+        self.follow = True
+        self.filter.set("All jobs")
+        self.stop_import.clear()
+        self.importer = threading.Thread(target=self.import_files, args=(scope, args),
+                                         daemon=True, name="RiftDesk import")
+        self.importer.start()
+        self.control_state()
+
+    def import_files(self, videos, options):
+        worker_app = self.app
+        failed, queued = [], 0
+        for path, length in videos:
+            if self.stop_import.is_set():
+                failed.append(path)
+                continue
+            job = None
+            try:
+                job = worker_app.register(path.name, *options, length)
+                with worker_app.lock:
+                    self.import_job = job
+                def advance(percent):
+                    worker_app.change(job, progress=round(percent, 1))
+                stage_local(path, job, length, advance, self.stop_import.is_set)
+                with worker_app.lock:
+                    if job.cancel.is_set() or self.stop_import.is_set():
+                        raise InterruptedError("Import cancelled.")
+                    worker_app.change(job, progress=0, message="Waiting in queue")
+                    self.import_job = None
+                    worker_app.ready.put(job)
+                    queued += 1
+            except (OSError, ValueError, InterruptedError) as exc:
+                if job:
+                    with suppress(OSError):
+                        job.tmp.cleanup()
+                    state = "cancelled" if isinstance(exc, InterruptedError) else "failed"
+                    worker_app.change(job, status=state, progress=None, message=clean_error(exc))
+                    with worker_app.lock:
+                        self.import_job = None
+                else:
+                    self.events.put(("notice", clean_error(exc)))
+                failed.append(path)
+        self.events.put(("imported", (queued, failed)))
+
+    def current_jobs(self):
+        with self.app.lock:
+            return [j.public() for j in reversed(self.app.jobs.values())]
+
+    def follow_active(self):
+        self.follow = True
+        for row in self.tree.selection():
+            self.tree.selection_remove(row)
+        self.refresh()
+
+    def tree_selection(self, _event):
+        if self.tree.selection():
+            self.follow = False
+        self.refresh()
+
+    def selected_job(self):
+        selection = self.tree.selection()
+        with self.app.lock:
+            return self.app.jobs.get(selection[0]) if selection else None
+
+    def escape_cancel(self, event):
+        if event.widget.winfo_toplevel() == self.root and str(event.widget) not in {
+                str(self.factorbox), str(self.modelbox)}:
+            self.cancel_active()
+
+    def active_target(self):
+        # Import copies happen off-thread while a different job can render.
+        with self.app.lock:
+            return next((j for j in self.app.jobs.values()
+                         if j.status not in TERMINAL | {"queued"}), None)
+
+    def cancel_import(self):
+        if not self.is_importing() or self.stop_import.is_set():
+            return False
+        self.stop_import.set()
+        with self.app.lock:
+            job = self.import_job
+            if job and job.status not in TERMINAL:
+                job.cancel.set()
+                job.message = "Cancelling…"
+        self.notice.set("Cancelling file import…")
+        self.refresh()
+        return True
+
+    def cancel_active(self):
+        with self.app.lock:
+            job = self.active_target()
+            if job is None and not self.is_importing():
+                job = next((j for j in self.app.jobs.values() if j.status == "queued"), None)
+            if job:
+                if not job.cancel.is_set():
+                    job.cancel.set()
+                    job.message = "Cancelling…"
+                    self.notice.set("Cancellation requested. Waiting for tools to stop.")
+            elif self.is_importing():
+                self.cancel_import()
+        self.refresh()
+
+    def cancel_all(self):
+        with self.app.lock:
+            busy = self.is_importing() or any(j.status not in TERMINAL for j in self.app.jobs.values())
+        if not busy or not messagebox.askyesno("Cancel queue?",
+                "Cancel the current render, file import and all waiting jobs?",
+                parent=self.root, icon="warning"):
+            return
+        self.stop_import.set()
+        with self.app.lock:
+            for j in self.app.jobs.values():
+                if j.status not in TERMINAL:
+                    j.cancel.set()
+                    j.message = "Cancelling…"
+        self.notice.set("Stopping the current work and queue…")
+        self.refresh()
+
+    def cancel_selected(self):
+        j = self.selected_job()
+        if j:
+            with self.app.lock:
+                if j.status not in TERMINAL:
+                    j.cancel.set()
+                    j.message = "Cancelling…"
+                    self.notice.set("Cancellation requested.")
+        self.refresh()
+
+    def open_output(self):
+        try:
+            open_path(self.app.output)
+        except (ValueError, OSError) as exc:
+            messagebox.showerror("Output folder", clean_error(exc), parent=self.root)
+
+    def open_result(self):
+        j = self.selected_job()
+        if j and j.status == "done" and j.output:
+            try:
+                open_path(j.output)
+            except (ValueError, OSError) as exc:
+                messagebox.showerror("Open video", clean_error(exc), parent=self.root)
+
+    def paint_chart(self):
+        w, h = self.canvas.winfo_width(), self.canvas.winfo_height()
+        if w < 4 or h < 4:
+            return
+        self.canvas.delete("all")
+        for p in range(1, 6):
+            x = (w - 16) * p / 6 + 8
+            self.canvas.create_line(x, 8, x, h - 10, fill=BORDER)
+        for p in range(1, 4):
+            y = (h - 16) * p / 4 + 8
+            self.canvas.create_line(8, y, w - 8, y, fill=BORDER)
+        if len(self.trace) < 2:
+            return
+        peak = max(self.trace) * 1.14
+        xy = []
+        for p, value in enumerate(self.trace):
+            xy += [8 + p * (w - 16) / (len(self.trace) - 1),
+                   h - 11 - value / peak * (h - 20)]
+        self.canvas.create_polygon([8, h - 11] + xy + [w - 8, h - 11], fill="#514339", outline="")
+        self.canvas.create_line(xy, width=2, fill=ACCENT, joinstyle="round")
+
+    def update_monitor(self, meta):
+        self.resource_line(meta)
+        if meta is None:
+            if self.monitor_job is not None:
+                self.trace, self.trace_key, self.monitor_job = [], None, None
+                self.paint_chart()
+            self.phase.configure(text="Idle", fg=ACCENT)
+            self.speed.configure(text="—")
+            self.speed_head.configure(text="Processing FPS")
+            self.progress["value"] = 0
+            self.message.configure(text="Add videos to get started.")
+            for s in self.small_stats.values():
+                s.configure(text="—")
+            return
+        state = meta["status"]
+        changed = meta["id"] != self.monitor_job
+        if changed:
+            self.trace, self.trace_key, self.monitor_job = [], None, meta["id"]
+        if state == "interpolating" and fps(meta["processingFps"]) != "—":
+            mark = (meta["frames"], meta["processingFps"])
+            if mark != self.trace_key:
+                self.trace_key = mark
+                self.trace = (self.trace + [meta["processingFps"]])[-32:]
+                changed = True
+        if changed:
+            self.paint_chart()
+        speed = fps(meta["processingFps"])
+        self.speed_head.configure(text="Processing FPS" if state == "interpolating" else
+                                  "Last measured FPS" if speed != "—" else "Processing FPS")
+        self.speed.configure(text=speed)
+        cancelling = meta["message"] == "Cancelling…"
+        importing = state == "queued" and meta["message"] == "Receiving local video"
+        self.phase.configure(text="Cancelling…" if cancelling else "Importing" if importing else STATUS[state],
+                             fg=GOOD if state == "done" else BAD if state in {"failed","cancelled"} or cancelling else ACCENT)
+        values = (fps(meta["sourceFps"]), fps(meta["targetFps"]),
+                  clock(meta["elapsed"]) if state != "queued" else "—",
+                  clock(meta["eta"]) if state == "interpolating" else "—")
+        for child, value in zip(self.small_stats.values(), values):
+            child.configure(text=value)
+        self.progress["value"] = meta["progress"] if isinstance(meta["progress"], (int, float)) else 0
+        frames = f' · {meta["frames"]:,}/{meta["totalFrames"]:,} frames' if meta["totalFrames"] else ""
+        detail = f'{meta["name"]} · {meta["message"]}{frames}'
+        if meta.get("warnings"):
+            detail += "\n" + " ".join(meta["warnings"])
+        self.message.configure(text=detail[:345])
+
+    def resource_line(self, meta):
+        cpu, ram = self.meter.read()
+        summary = []
+        if cpu is not None:
+            summary.append(f"System CPU {cpu}%")
+        if ram is not None:
+            summary.append(f"{ram:.1f} GiB RAM available")
+        elif meta is not None and isinstance(meta.get("availableRamMiB"), int):
+            summary.append(f"{meta['availableRamMiB'] / 1024:.1f} GiB RAM at start")
+        if meta is not None:
+            threads = meta.get("cpuThreads") or {}
+            stage = meta.get("status")
+            key = "decode" if stage == "decoding" else "encode" if stage == "encoding" else None
+            if key and threads.get(key + "Read") and threads.get(key + "Write"):
+                summary.append(f"FFmpeg threads: {threads[key + 'Read']} read / {threads[key + 'Write']} write")
+            elif stage == "interpolating":
+                summary.append("GPU inference · CPU prepares and writes frames")
+        self.resources.configure(text="  ·  ".join(summary) or "GPU inference · CPU preparation and export")
+
+    def refresh(self):
+        jobs = self.current_jobs()
+        status_filter = {"All jobs": None, "In progress": "active", "Completed": "done",
+                         "Failed": "failed", "Cancelled": "cancelled"}[self.filter.get()]
+        visible = [x for x in jobs if status_filter is None or
+                   (x["status"] not in TERMINAL if status_filter == "active" else x["status"] == status_filter)]
+        rows = []
+        for j in visible:
+            state = ("Cancelling…" if j["message"] == "Cancelling…" else "Importing"
+                     if j["status"] == "queued" and j["message"] == "Receiving local video"
+                     else STATUS.get(j["status"], j["status"]))
+            if state != "Cancelling…" and j["status"] not in TERMINAL and j["progress"] is not None:
+                state += f'  {round(j["progress"])}%'
+            rows.append((j["id"], j["status"], (j["output"] or j["name"], state,
+                                                   fps(j["sourceFps"]), fps(j["targetFps"]))))
+        selection = self.tree.selection()
+        if rows != self.last_rows:
+            self.last_rows = rows
+            allowed = {entry[0] for entry in rows}
+            rem = [s for s in self.tree.get_children() if s not in allowed]
+            if rem:
+                self.tree.delete(*rem)
+            for idx, (iid, tag, columns) in enumerate(rows):
+                if self.tree.exists(iid):
+                    self.tree.item(iid, values=columns, tags=(tag,))
+                    self.tree.move(iid, "", idx)
+                else:
+                    self.tree.insert("", idx, iid, values=columns, tags=(tag,))
+        picked = next((j for j in visible if j["id"] in selection), None)
+        live = next((j for j in jobs if j["status"] not in TERMINAL | {"queued"}), None)
+        queued = next((j for j in reversed(jobs) if j["status"] == "queued"), None)
+        target = live or queued or (picked if not self.follow else None) or (jobs[0] if jobs else None)
+        self.update_monitor(target)
+        working = live or queued
+        requested = bool(working and working["message"] == "Cancelling…") or (
+            not live and self.is_importing() and self.stop_import.is_set())
+        busy = working is not None or self.is_importing()
+        self.cancel_active_button.configure(text="Cancelling…" if requested else
+            "Cancel import" if not live and self.is_importing() else "Cancel active",
+            state="normal" if busy and not requested else "disabled")
+        self.cancel_queue_button.configure(state="normal" if busy else "disabled")
+        if self.is_importing() and (live or self.stop_import.is_set()):
+            if not self.cancel_import_button.winfo_manager():
+                self.cancel_import_button.pack(side="right", padx=(0, 7))
+            self.cancel_import_button.configure(state="disabled" if self.stop_import.is_set() else "normal",
+                text="Stopping import…" if self.stop_import.is_set() else "Cancel file import")
+        else:
+            self.cancel_import_button.pack_forget()
+        self.queue_title.configure(text=f"Render queue ({len(jobs)})" if jobs else "Render queue")
+        self.cancel_button.configure(state="normal" if picked and picked["status"] not in TERMINAL
+                                     and picked["message"] != "Cancelling…" else "disabled")
+        self.result_button.configure(state="normal" if picked and picked["status"] == "done" else "disabled")
+
+    def tick(self):
+        while True:
+            try:
+                kind, data = self.events.get_nowait()
+            except queue.Empty:
+                break
+            if kind == "notice":
+                self.notice.set(data)
+            elif kind == "imported":
+                queued, remaining = data
+                self.selected = remaining
+                if not remaining:
+                    self.clip_label.configure(text="Choose one or more videos", fg=MUTED)
+                elif len(remaining) != 1:
+                    self.clip_label.configure(text=f"{len(remaining)} videos selected", fg=TEXT)
+                else:
+                    self.clip_label.configure(text=remaining[0].name[:90], fg=TEXT)
+                if self.stop_import.is_set():
+                    self.notice.set("File import stopped.")
+                elif queued:
+                    self.notice.set(f"{queued} render{'s' if queued != 1 else ''} queued.")
+            elif kind == "shutdown":
+                self.root.destroy()
+                return
+            elif kind == "download":
+                self.notice.set(data)
+                self.setup_contents()
+            elif kind == "update":
+                phase, result = data
+                self.setup_worker = None
+                self.installing = False
+                self.update_operation = None
+                if self.closing:
+                    continue
+                if phase == "error":
+                    self.notice.set(result)
+                    self.setup_contents()
+                elif phase == "offer":
+                    self.setup_contents()
+                    if result is None:
+                        self.notice.set("No newer RiftDesk release found.")
+                        self.setup_contents()
+                    elif self.setup_window.winfo_exists() and messagebox.askyesno(
+                            "Download RiftDesk update?",
+                            f"RiftDesk {result.version} is available (you have {result.current}).\n\n"
+                            f"Download and verify the {max(1, round(result.size / 1024 / 1024))} MiB release? "
+                            "Your app files will not change yet.",
+                            parent=self.setup_window):
+                        self.launch_update("stage", result)
+                elif phase == "staged":
+                    self.setup_contents()
+                    if self.setup_window.winfo_exists() and messagebox.askyesno(
+                            "Install the verified update?",
+                            "RiftDesk will close so the update can be applied. Reopen it from "
+                            "the same launcher afterward. RIFE tools and output videos are kept.",
+                            parent=self.setup_window, icon="question"):
+                        self.launch_update("install", result)
+                    else:
+                        self.notice.set("The update was staged, but not installed.")
+                        self.setup_contents()
+                elif phase == "accepted":
+                    self.notice.set("Closing so the verified update can be applied…")
+                    self.close()
+            elif kind == "scan":
+                success, result, was_install = data
+                self.setup_worker = None
+                self.installing = False
+                if self.closing:
+                    if success:
+                        threading.Thread(target=result.shutdown, daemon=True).start()
+                    continue
+                if success:
+                    previous = self.app
+                    self.app = result
+                    with previous.lock, self.app.lock:
+                        self.app.jobs.update(previous.jobs)
+                    self.scan()
+                    self.notice.set("RIFE 4.26 Vulkan files ready. Run a short render to check your GPU." if was_install
+                                    else "Checked the local tools.")
+                    self.setup_contents()
+                    threading.Thread(target=previous.shutdown, daemon=True).start()
+                else:
+                    self.notice.set(result)
+                    self.setup_contents()
+        self.control_state()
+        self.refresh()
+        self.root.after(350, self.tick)
+
+    def setup(self):
+        window = getattr(self, "setup_window", None)
+        if window and window.winfo_exists():
+            window.lift()
+            return
+        window = self.setup_window = tk.Toplevel(self.root)
+        window.title("RiftDesk · Tools and setup")
+        window.geometry("640x410")
+        window.minsize(565, 320)
+        window.configure(bg=PANEL, padx=18, pady=13)
+        window.transient(self.root)
+        self.label(window, "Tools and setup", ("Segoe UI Semibold", 17)).pack(anchor="w", pady=(0, 6))
+        self.setup_list = tk.Frame(window, bg=PANEL)
+        self.setup_list.pack(fill="x", pady=(3, 8))
+        self.label(window, "Radeon: choose RIFE 4.26 Vulkan. CUDA is NVIDIA-only.\n"
+                   "Check again after placing tools in the folders listed in START-HERE.md.",
+                   tone=MUTED, justify="left").pack(fill="x", pady=(0, 12))
+        button_bar = tk.Frame(window, bg=PANEL)
+        button_bar.pack(fill="x")
+        self.recheck = self.action(button_bar, "Check again", self.rescan)
+        self.recheck.pack(side="left")
+        self.action(button_bar, "App folder", lambda: open_path(ROOT)).pack(side="left", padx=8)
+        self.install_button = self.action(button_bar, "Get RIFE 4.26", self.get_vulkan, True)
+        self.install_button.pack(side="left")
+        self.stop_install = self.action(button_bar, "Cancel download", self.stop_setup.set)
+        self.stop_install.pack(side="left", padx=8)
+        self.action(button_bar, "Close", window.destroy).pack(side="right")
+        update_bar = tk.Frame(window, bg=PANEL)
+        update_bar.pack(fill="x", pady=(8, 0))
+        self.update_button = self.action(update_bar, "Check for updates", lambda: self.launch_update("check"))
+        self.update_button.pack(side="left")
+        self.setup_note = self.label(window, tone=MUTED, font=("Segoe UI", 9), wraplength=550, justify="left")
+        self.setup_note.pack(fill="x", pady=(9, 0))
+        self.setup_contents()
+
+    def setup_contents(self):
+        if not getattr(self, "setup_window", None) or not self.setup_window.winfo_exists():
+            return
+        for child in self.setup_list.winfo_children():
+            child.destroy()
+        tools = [("FFmpeg + ffprobe", self.tool_state["ffmpeg"])]
+        tools.extend((f'{m["label"]} · {m["backend"]}', m["available"]) for m in self.tool_state["models"])
+        for label, available in tools:
+            row = tk.Frame(self.setup_list, bg=CARD, padx=8, pady=4)
+            row.pack(fill="x", pady=2)
+            self.label(row, label).pack(side="left")
+            self.label(row, "Found" if available else "Not installed", tone=GOOD if available else WARN).pack(side="right")
+        self.recheck.configure(state="disabled" if self.setup_worker else "normal")
+        self.install_button.configure(state="disabled" if self.setup_worker or not find_spec("rife_dependency")
+                                      or any(m["id"] == "v426" and m["available"] for m in self.tool_state["models"])
+                                      else "normal")
+        self.stop_install.configure(state="normal" if self.installing else "disabled")
+        self.update_button.configure(state="disabled" if self.setup_worker or not find_spec("updates") else "normal")
+        self.setup_note.configure(text=self.notice.get())
+
+    def rescan(self):
+        if self.setup_worker or self.closing:
+            return
+        with self.app.lock:
+            busy = self.is_importing() or any(j.status not in TERMINAL for j in self.app.jobs.values())
+        if busy:
+            self.setup_note.configure(text="Wait for active renders before rescanning tools.")
+            return
+        self.go.configure(state="disabled")
+        def check():
+            try:
+                self.events.put(("scan", (True, App(self.args), False)))
+            except (OSError, RuntimeError, ValueError) as exc:
+                self.events.put(("scan", (False, clean_error(exc), False)))
+        self.setup_worker = threading.Thread(target=check, daemon=True, name="RiftDesk setup")
+        self.setup_worker.start()
+        self.notice.set("Checking local tools…")
+        self.setup_contents()
+
+    def get_vulkan(self):
+        if self.setup_worker or self.closing:
+            return
+        with self.app.lock:
+            busy = self.is_importing() or any(j.status not in TERMINAL for j in self.app.jobs.values())
+        if busy:
+            self.setup_note.configure(text="Wait for active renders before adding tools.")
+            return
+        if not messagebox.askyesno("Get RIFE 4.26 Vulkan?",
+            "Download the RIFE 4.26 executable and model files from the TNTwise GitHub release?\n\n"
+            "RiftDesk checks the downloaded files and stores them in its app folder. "
+            "Nothing will be run until you start a render.",
+            icon="question", parent=self.setup_window):
+            return
+        self.stop_setup.clear()
+        self.installing = True
+        def install():
+            last = 0.0
+            def progress(received, total):
+                nonlocal last
+                now = time.monotonic()
+                if now - last >= .4 or received == total:
+                    last = now
+                    shown = f" {100 * received / total:.0f}%" if total else ""
+                    self.events.put(("download", "Downloading and verifying RIFE files…" + shown))
+            try:
+                from rife_dependency import install_vulkan426
+                install_vulkan426(ROOT, progress, self.stop_setup.is_set)
+                if not self.closing:
+                    self.events.put(("scan", (True, App(self.args), True)))
+            except InterruptedError:
+                self.events.put(("scan", (False, "RIFE download cancelled.", True)))
+            except (OSError, ValueError, RuntimeError, ImportError) as exc:
+                self.events.put(("scan", (False, clean_error(exc), True)))
+        self.setup_worker = threading.Thread(target=install, daemon=True, name="RiftDesk dependency")
+        self.setup_worker.start()
+        self.notice.set("Getting RIFE 4.26 Vulkan from GitHub…")
+        self.setup_contents()
+
+    def launch_update(self, phase, payload=None):
+        if self.setup_worker or self.closing:
+            return
+        if not find_spec("updates"):
+            self.notice.set("This RiftDesk build does not include the update helper.")
+            self.setup_contents()
+            return
+        with self.app.lock:
+            busy = self.is_importing() or any(j.status not in TERMINAL for j in self.app.jobs.values())
+        if busy:
+            self.notice.set("Finish active renders before checking for or installing updates.")
+            self.setup_contents()
+            return
+        self.stop_setup.clear()
+        self.installing = phase == "stage"
+        self.update_operation = phase
+        def worker():
+            try:
+                from updates import check_for_update, schedule_install, stage_update
+                if phase == "check":
+                    self.events.put(("update", ("offer", check_for_update(ROOT))))
+                elif phase == "stage":
+                    last = 0.0
+                    def progress(done, total):
+                        nonlocal last
+                        now = time.monotonic()
+                        if now - last >= .4 or done == total:
+                            last = now
+                            percent = f" {100 * done / total:.0f}%" if total else ""
+                            self.events.put(("download", "Downloading and verifying update…" + percent))
+                    plan = stage_update(ROOT, payload, progress, self.stop_setup.is_set)
+                    self.events.put(("update", ("staged", plan)))
+                elif phase == "install" and not self.stop_setup.is_set():
+                    schedule_install(payload)
+                    self.events.put(("update", ("accepted", None)))
+            except InterruptedError:
+                self.events.put(("update", ("error", "Update download cancelled.")))
+            except (OSError, ValueError, RuntimeError, ImportError) as exc:
+                self.events.put(("update", ("error", clean_error(exc))))
+        self.notice.set({"check":"Checking for updates…", "stage":"Preparing update download…",
+                         "install":"Starting the verified install helper…"}[phase])
+        self.setup_worker = threading.Thread(target=worker, daemon=True, name="RiftDesk update")
+        self.setup_worker.start()
+        self.control_state()
+        self.setup_contents()
+
+    def close(self):
+        if self.closing:
+            return
+        app = self.app
+        with app.lock:
+            busy = any(j.status not in TERMINAL for j in app.jobs.values()) or self.is_importing() or self.installing
+        if busy and not messagebox.askyesno("Exit RiftDesk?", "Cancel active work and close?",
+                                            parent=self.root, icon="warning"):
+            return
+        self.closing = True
+        self.stop_import.set()
+        self.stop_setup.set()
+        self.control_state()
+        self.notice.set("Closing RiftDesk…")
+        def finish():
+            with app.lock:
+                for job in app.jobs.values():
+                    if job.status not in TERMINAL:
+                        job.cancel.set()
+            if self.importer:
+                self.importer.join()
+            if self.setup_worker:
+                self.setup_worker.join(timeout=5)
+            app.shutdown()
+            self.events.put(("shutdown", None))
+        threading.Thread(target=finish, daemon=True, name="RiftDesk shutdown").start()
+
+
+def self_test():
+    from types import SimpleNamespace
+    assert fps(23.976) == "23.976" and fps(None) == "—"
+    assert clock(3661) == "1:01:01" and clock(None) == "—"
+    with tempfile.TemporaryDirectory(prefix="rift-smoke-") as temp:
+        d = Path(temp)
+        src = d / "test.mp4"
+        src.write_bytes(b"\x12" * (1024 ** 2 + 15))
+        job = SimpleNamespace(input=d / "stage.mp4", cancel=threading.Event())
+        stage_local(src, job, video_size(src), lambda _n: None)
+        assert src.read_bytes() == job.input.read_bytes()
+        job = SimpleNamespace(input=d / "cancel.mp4", cancel=threading.Event())
+        job.cancel.set()
+        try:
+            stage_local(src, job, video_size(src), lambda _n: None)
+        except InterruptedError:
+            pass
+        else:
+            raise AssertionError("Cancelled staging must abort")
+    print("RiftDesk native staging and monitor formatting: PASS")
+
+
+def main(argv=None):
+    args = parse_args(argv)
+    if args.smoke_test:
+        self_test()
+        return
+    if os.name == "nt":
+        with suppress(Exception):
+            import ctypes
+            ctypes.windll.shcore.SetProcessDpiAwareness(1)
+    root = tk.Tk()
+    if args.smoke_ui:
+        root.withdraw()
+    try:
+        app = App(args)
+    except (OSError, ValueError, RuntimeError) as exc:
+        if args.smoke_ui:
+            root.destroy()
+            raise
+        messagebox.showerror("RiftDesk could not start", clean_error(exc), parent=root)
+        root.destroy()
+        return
+    window = None
+    try:
+        window = Desktop(root, args, app)
+        if args.smoke_ui:
+            root.update_idletasks()
+            assert window.go.winfo_exists() and window.speed.cget("text") == "—"
+            print("RiftDesk native Tk window constructed: PASS")
+            root.destroy()
+        else:
+            root.mainloop()
+    finally:
+        if window is None:
+            app.shutdown()
+        elif not window.closing:
+            window.app.shutdown()
+
+
+if __name__ == "__main__":
+    main()

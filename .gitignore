@@ -1,0 +1,11 @@
+__pycache__/
+*.py[cod]
+.venv/
+.env
+.env.*
+bin/
+models/
+Practical-RIFE/
+*.zip
+*.log
+.riftdesk-*/
