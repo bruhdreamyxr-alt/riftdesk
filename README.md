@@ -12,11 +12,16 @@
 
 NVIDIA cards also work with Vulkan. The EXE includes the Practical-RIFE 4.26 checkpoint. The separate **[CUDA runtime](CUDA-SETUP.md)** is optional and used by both optional NVIDIA backends.
 
-## Desktop preview
+## New in 0.8.1
 
-The preview puts the source video, frame rate, output quality and queue in one workspace. Choose **Preview 3 s** for synchronized playback and frame stepping. A single video stays loaded after you start a render, so you can compare settings or queue another export. **Settings** includes GPU selection, audio and scene cuts. **Setup** lists installed tools and updates.
+![RiftDesk showing a source clip and the new render settings panel](docs/workspace.png)
 
-The GitHub download above points to the latest stable release. The redesigned workspace is available in the local preview build.
+- **Redesigned workspace.** Drop videos onto the window, see the source frame and adjust the model, frame rate and quality alongside it. The live monitor appears during renders. A single clip stays loaded after export.
+- **Compare motion.** Play the source and interpolated video in sync, scrub the timeline or step through individual frames. Select **Try sample** to test the new 12 FPS orbit animation.
+- **Settings and setup.** Choose a GPU, audio and scene-cut options in **Settings**. Open **Setup** to check local tools and install updates.
+- **CPU and GPU overlap.** RIFE 4.26 Vulkan can prepare the next input frame and send finished RGB frames to FFmpeg while the GPU interpolates. It uses bounded buffers and checks available memory before enabling this work. Speed varies by clip and hardware.
+
+To upgrade from 0.8.0, open **Setup → Check for updates**. The private repository requires GitHub CLI signed in with repository access. Users on 0.7.1 or earlier can download the latest EXE directly.
 
 ## New in 0.8.0
 

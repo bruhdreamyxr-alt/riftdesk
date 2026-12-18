@@ -42,7 +42,7 @@ For the standalone app, choose **Setup → GitHub releases**, download the lates
 
 In the installed or portable EXE, open **Setup → Check for updates**. Allow the download, then confirm installation. RiftDesk checks GitHub’s SHA-256 digest, checks the version, runs a startup test and replaces the current EXE. It restarts automatically. The new EXE includes its matching runtime, models and tools. If startup fails, the updater attempts to restore the previous EXE. Keep room for a second download, backup and expanded cache. Old caches can remain after upgrades. The optional NVIDIA runtime and external TensorRT packages are separate.
 
-For private releases, install GitHub CLI in its standard Windows location and sign in once with `gh auth login` using an account with access. Offline rendering needs no login. The 0.7.1 standalone EXE requires a one-time manual download of 0.8.0.
+For private releases, install GitHub CLI in its standard Windows location and sign in once with `gh auth login` using an account with access. Offline rendering needs no login. Users of the 0.7.1 standalone EXE should download the latest RiftDesk.exe once to enable in-app updates.
 
 To uninstall, open Windows Settings → Apps → Installed apps → RiftDesk → Uninstall. Videos, settings and optional CUDA files are retained.
 
