@@ -4,6 +4,18 @@ The Windows x64 worker is restricted to the exact RIFE 4.26 parameter and weight
 
 One worker owns one model and GPU. It accepts a little-endian header of six 32-bit integers (width, height, source count, output count, inference lanes, folder UTF-16 code units), a UTF-16LE folder name and a byte per output frame for cut holds. It decodes each normalized source PNG once with WIC, retains a rolling pair of frames and their NCNN encoder outputs, and sends packed RGB24 directly to the host. It never reuses a time-dependent flow field. The host verifies the ready and completion signatures, output sizes and count. There is a 120-second idle timeout. CPU, CUDA and other RIFE graphs do not use this worker.
 
+While the GPU interpolates, the CPU can decode one upcoming PNG and send one completed RGB frame to the encoder. The two RGB buffers together hold about 11.9 MiB at 1920 × 1080. At job start this needs at least four logical processors and at least 2 GiB plus four RGB frame sizes of available physical memory and commit headroom. Otherwise the worker uses serial input and output. All Vulkan resources stay on the rendering side. The writer finishes each frame before the next write and flushes the last frame before the job trailer.
+
+Set `RIFTDESK_SERIAL_IO=1` before launching to disable the extra overlap for comparison. Run `py -B tests/check_vulkan_io.py C:\Path\To\bin` on a capable Windows machine to compare the staged worker's serial and automatic output for two requests in one process.
+
+To compare two worker builds on your own footage, run the following from the source checkout.
+
+~~~powershell
+py -B tests/benchmark_vulkan_io.py clip.mp4 C:\Stable\bin C:\Preview\bin --pairs 2
+~~~
+
+Each 2× lossless export starts a fresh renderer. The order reverses on alternate pairs. Both workers use one GPU lane, GPU 0, and the same candidate model and FFmpeg tools. The test checks the frame count, decoded RGB hashes and exported audio. A warning or fallback to the classic renderer disqualifies a timing pair. The worker can still disable background I/O under memory pressure, so the result measures the automatic behavior of each build. More trials and different source clips help distinguish a small timing change from normal variation.
+
 The graph generator replaces forty sequences of multiply, add and leaky ReLU with one GPU dispatch each. It keeps both intermediate half-storage rounding steps and FP32 arithmetic. The NCNN scalar cast patch preserves subnormal half values to match F16C round-toward-zero on the reference build. Changing the toolchain or shaders requires rerunning RGB parity tests.
 
 ## Build

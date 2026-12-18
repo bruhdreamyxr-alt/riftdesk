@@ -28,10 +28,23 @@ template<class T> struct Com {
     T* operator->() const { return ptr; }
 };
 struct Frame {
-    Bytes rgb;
+    // A background pipe write may outlive the frame's GPU allocations.
+    std::shared_ptr<Bytes> rgb = std::make_shared<Bytes>();
     VkMat pixels, features;
 };
 using Image = std::shared_ptr<Frame>;
+static bool can_overlap(int w,int h) {
+    // Reserve room for the iGPU, encoder and other apps. One extra RGB input,
+    // one outgoing RGB buffer, and headroom for WIC's temporary allocations.
+    MEMORYSTATUSEX memory{};
+    memory.dwLength=sizeof(memory);
+    const uint64_t reserve=2ull<<30;
+    const uint64_t budget=uint64_t(w)*h*3*4;
+    return GetActiveProcessorCount(ALL_PROCESSOR_GROUPS)>=4 &&
+           GlobalMemoryStatusEx(&memory) && memory.ullAvailPhys>=reserve+budget &&
+           memory.ullAvailPageFile>=reserve+budget &&
+           !GetEnvironmentVariableW(L"RIFTDESK_SERIAL_IO",nullptr,0);
+}
 struct Arena {
     VkBlobAllocator blobs;
     VkStagingAllocator staging;
@@ -70,10 +83,13 @@ struct Job {
         std::future<int> done; // wait before releasing a command buffer on exceptions
     };
     std::deque<Output> pending;
+    bool overlap;
+    std::future<void> writing;
     size_t active=0, turn=0;
     int predictions=0;
     Job(RIFE& model,int width,int height,int threads)
-      : net(model),w(width),h(height),pw((w+63)/64*64),ph((h+63)/64*64),input(model) {
+      : net(model),w(width),h(height),pw((w+63)/64*64),ph((h+63)/64*64),input(model),
+        overlap(can_overlap(w,h)) {
         for(int i=0;i<threads;++i) lanes.emplace_back(new Arena(model));
     }
     Image load(IWICImagingFactory* factory,const std::wstring& folder,int i) {
@@ -89,15 +105,15 @@ struct Job {
         require(SUCCEEDED(frame->GetSize(&width,&height)) && width==w && height==h);
         require(SUCCEEDED(WICConvertBitmapSource(GUID_WICPixelFormat24bppRGB,frame.ptr,&source.ptr)));
         auto result=std::make_shared<Frame>();
-        result->rgb.resize(w*h*3);
-        require(SUCCEEDED(source->CopyPixels(nullptr,w*3,w*h*3,result->rgb.data())));
+        result->rgb->resize(w*h*3);
+        require(SUCCEEDED(source->CopyPixels(nullptr,w*3,w*h*3,result->rgb->data())));
         return result;
     }
     void prepare(Image& img) {
         if (!img->features.empty()) return;
         VkCompute cmd(net.vkdev);
         VkMat uploaded;
-        Mat raw(w,h,img->rgb.data(),size_t(3),1);
+        Mat raw(w,h,img->rgb->data(),size_t(3),1);
         cmd.record_clone(raw,uploaded,input.opt);
         img->pixels.create(pw,ph,3,size_t(2),1,&input.blobs);
         transform(cmd,net.rife_preproc,uploaded,img->pixels);
@@ -108,12 +124,19 @@ struct Job {
     }
     void drain() {
         auto& frame=pending.front();
+        auto pixels=frame.a->rgb;
         if (frame.cmd) {
             require(frame.done.get()==0);
-            send_data(frame.rgb.data(),frame.rgb.size());
+            pixels=std::make_shared<Bytes>(std::move(frame.rgb));
             --active;
-        } else send_data(frame.a->rgb.data(),frame.a->rgb.size());
+        }
         pending.pop_front();
+        // Keep all Vulkan ownership on this thread. Only immutable RGB bytes
+        // cross to the pipe writer, and at most one write is in flight.
+        if (writing.valid()) writing.get();
+        if (overlap) {
+            writing=std::async(std::launch::async,[pixels](){send_data(pixels->data(),pixels->size());});
+        } else send_data(pixels->data(),pixels->size());
     }
     void output(Image left,Image right,float t) {
         while(pending.size()>=6 || (t>0 && active>=lanes.size())) drain();
@@ -148,11 +171,21 @@ struct Job {
     }
     void run(IWICImagingFactory* factory,const std::wstring& path,int n,int target,const Bytes& holds) {
         Image left=load(factory,path,0);
+        std::future<Image> prefetched;
         int j=0;
         const double scale=double(n)/target;
         for(int i=0;i<n;++i) {
-            Image right=i+1<n ? load(factory,path,i+1) : left;
-            const bool same=(left==right || left->rgb==right->rgb);
+            Image right=i+1<n ? (prefetched.valid() ? prefetched.get() : load(factory,path,i+1)) : left;
+            if (overlap && i+2<n) {
+                prefetched=std::async(std::launch::async,[this,factory,&path,index=i+2](){
+                    // The factory and this CPU thread share the COM MTA.
+                    require(SUCCEEDED(CoInitializeEx(nullptr,COINIT_MULTITHREADED)));
+                    auto image=load(factory,path,index);
+                    CoUninitialize();
+                    return image;
+                });
+            }
+            const bool same=(left==right || *left->rgb==*right->rgb);
             if(same) right=left;
             while(j<target) {
                 float position=float(j*scale);
@@ -165,6 +198,7 @@ struct Job {
             left=right;
         }
         while(!pending.empty()) drain();
+        if (writing.valid()) writing.get();
         uint32_t summary[2]={0x52444631u,(uint32_t)predictions};
         send_data(summary,sizeof(summary));
         fflush(stdout);

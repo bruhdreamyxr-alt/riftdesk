@@ -4,6 +4,10 @@
 2. The EXE includes Python, Tcl/Tk, FFmpeg, ffprobe, 36 RIFE v4 Vulkan models, VapourSynth with IMWRI and RIFE, DAIN, and the Practical-RIFE 4.26 checkpoint. Use Vulkan with a compatible AMD, Intel or NVIDIA GPU and driver. The optional NVIDIA PyTorch and TensorRT backends require the [optional CUDA runtime](CUDA-SETUP.md).
 3. Choose **Setup → Sample clip** or add a clip of your own. Start with **RIFE 4.26 Vulkan**, **2×**, **Auto GPU**, and **Lossless RGB**. Choose **Fast** for a smaller, more widely compatible file. The demo should export at **24 fps**.
 
+### CPU, GPU and memory
+
+With **RIFE 4.26 Vulkan** and **Auto GPU**, the GPU generates new frames. The CPU prepares frames and feeds FFmpeg for encoding. When spare memory and CPU cores are available, the streaming worker loads the next source frame and sends a finished frame in the background. The extra two RGB buffers use about 12 MiB at 1080p. No separate switch is needed. The worker keeps the same resolution and model even when memory is tight.
+
 ## Running a source checkout
 
 Start a source build with `py -B desktop.py`. These manual dependencies are for developers and legacy folder releases only. A source checkout needs 64-bit Windows, a Vulkan-capable GPU with working drivers, [Python 3.10 or newer with Tcl/Tk](https://www.python.org/downloads/windows/), and [FFmpeg plus ffprobe](https://ffmpeg.org/download.html#build-windows). It uses the FFmpeg tools on your PATH or beside each other in `bin`. No Python packages are needed for Vulkan. The RIFE 4.26 Vulkan EXE and matching model live together in `bin\vulkan426`. Radeon users do **not** need CUDA or legacy 4.6.
