@@ -30,6 +30,7 @@ MAX_FILE = 16 * 1024 * 1024
 MAX_MANIFEST = 64 * 1024
 CORE = frozenset((
     "VERSION", "RiftDesk.pyw", "Start RiftDesk.cmd", "app.py", "desktop.py",
+    "installed_updates.py", "nvidia_rife.py", "vulkan_profile.py", "vulkan_stream.py", "vs_stream.py",
     "engine.py", "latest.py", "pipeline.py", "rife_dependency.py", "updates.py",
 ))
 APP_FILES = CORE | {"README.md", "START-HERE.md", "CUDA-SETUP.md", "index.html",

@@ -1,0 +1,181 @@
+"""Bounded RGB stream from a persistent, hash-pinned RIFE 4.26 Vulkan process."""
+import hashlib
+import os
+from pathlib import Path
+import struct
+import subprocess
+import threading
+import time
+from contextlib import suppress
+
+from pipeline import RawFrameStream
+from engine import _sequence, _reuse_plan
+import vulkan_profile
+
+PARAM = "a08a2bbe1cff44baad19a3ba9cef2a7b5db47b02300386de2422e5fc9f8459f2"
+WEIGHTS = "94d58e30b75d7c7609cfa6f3bdad524deddd14f5f75e85c36d2f827ef5c64731"
+_HEADER = struct.Struct("<6i")
+_STATUS = struct.Struct("<II")
+
+
+class WorkerFailure(RuntimeError):
+    """A failed attempt can be re-run with the original CLI."""
+
+
+def _digest(path):
+    with path.open("rb") as f:
+        digest = hashlib.sha256()
+        for block in iter(lambda: f.read(1024 * 1024), b""):
+            digest.update(block)
+        return digest.hexdigest()
+
+
+def request(path, width, height, n, count, workers, holds):
+    folder = str(path.resolve()).encode("utf-16le")
+    if not (2 <= n <= count <= min(n * 16, 60000) and workers in (1, 2)
+            and 0 < len(folder) <= 65534 and 0 < width <= 16384 and 0 < height <= 16384
+            and width * height <= 4096**2):
+        raise ValueError("Unsupported frame stream dimensions or count.")
+    flags = bytearray(count)
+    for index in holds:
+        if not 1 <= index <= count:
+            raise ValueError("Invalid cut index.")
+        flags[index - 1] = 1
+    return _HEADER.pack(width, height, n, count, workers, len(folder)//2) + folder + flags
+
+
+class VulkanWorker:
+    def __init__(self, root):
+        self.exe = Path(root) / "bin/vulkan426/rift-vulkan.exe"
+        self.proc = self.timer = self.key = None
+        self.lock = threading.Lock()
+        self.disabled = False
+
+    def _close(self):
+        if self.timer:
+            self.timer.cancel()
+            self.timer = None
+        proc, self.proc = self.proc, None
+        self.key = None
+        if proc:
+            with suppress(OSError):
+                proc.kill()
+            with suppress(OSError, subprocess.TimeoutExpired):
+                proc.wait(timeout=4)
+            for pipe in (proc.stdin, proc.stdout):
+                with suppress(OSError):
+                    pipe.close()
+
+    def close(self):
+        with self.lock:
+            self._close()
+
+    def _expire(self):
+        with self.lock:
+            if self.timer is threading.current_thread():
+                self._close()
+
+    def prepare(self, model, source, width, height, n, count, gpu, threads, holds, cuts,
+                progress, cancelled, selected):
+        if (os.name != "nt" or gpu == -1 or self.disabled or not self.exe.is_file()
+                or len(str(model)) > 229 or os.environ.get("RIFTDESK_CLASSIC") == "1"):
+            return None
+        if _digest(model / "flownet.param") != PARAM or _digest(model / "flownet.bin") != WEIGHTS:
+            return None
+        sizes = [0] * n
+        _sequence(source, n, cancelled, dimensions=(width, height), sizes=sizes)
+        # Preserve the existing fast path for loops with repeated moving pairs.
+        plan = (_reuse_plan(source, sizes, cuts, count, cancelled)
+                if count % n == 0 and count // n in (2, 4, 8, 16) else None)
+        if plan is not None:
+            packed, slots = plan
+            moving = [s for s in slots if s is not None]
+            if not packed or len(moving) != len(set(moving)):
+                return None
+
+        def frames(finished):
+            with self.lock:
+                if cancelled() or finished.is_set():
+                    raise InterruptedError
+                try:
+                    yield from self._render(model, source, width, height, n, count, gpu,
+                                            threads, holds, progress, cancelled, selected, finished)
+                except InterruptedError:
+                    raise
+                except (OSError, WorkerFailure, struct.error) as exc:
+                    if cancelled():
+                        raise InterruptedError from None
+                    if not finished.is_set():
+                        self.disabled = True
+                        raise WorkerFailure("Vulkan streaming failed. Retrying with classic RIFE.") from exc
+
+        return RawFrameStream(frames, width, height, count)
+
+    def _render(self, model, source, width, height, n, count, gpu, threads, holds,
+                progress, cancelled, selected, finished):
+        key = (str(model), gpu)
+        if self.timer:
+            self.timer.cancel()
+            self.timer = None
+        cold = not self.proc or self.proc.poll() is not None or self.key != key
+        if cold:
+            self._close()
+            self.proc = subprocess.Popen([self.exe, model, str(-1 if gpu is None else gpu)],
+                cwd=self.exe.parent, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+            self.key = key
+        proc = self.proc
+        done = threading.Event()
+        start = last = last_report = time.monotonic()
+        success = False
+
+        def watch():
+            while not done.wait(.1):
+                now = time.monotonic()
+                if finished.is_set() or cancelled() or now - last > 180 or now - start > 7200:
+                    with suppress(OSError):
+                        proc.kill()
+                    return
+
+        watcher = threading.Thread(target=watch, daemon=True)
+        watcher.start()
+        try:
+            if cold:
+                magic, self.queues = _STATUS.unpack(proc.stdout.read(_STATUS.size))
+                if magic != 0x52444630 or not self.queues:
+                    raise WorkerFailure("Worker initialization failed.")
+            profile = ("native", *key, width, height, count / n)
+            limit = int(threads.split(":")[1])
+            workers = vulkan_profile.select_threads(profile, limit, self.queues, frames=count-n)
+            selected(workers)
+            proc.stdin.write(request(source, width, height, n, count, workers, holds))
+            proc.stdin.flush()
+            progress(0, count, 0)
+            begin = time.monotonic()
+            buf = bytearray(width * height * 3)
+            for i in range(1, count+1):
+                if proc.stdout.readinto(buf) != len(buf):
+                    raise WorkerFailure("Incomplete RGB frame.")
+                last = time.monotonic()
+                if last - last_report >= .25:
+                    progress(i, count, round(i / max(.001, last - start), 2))
+                    last_report = last
+                yield buf
+            magic, generated = _STATUS.unpack(proc.stdout.read(_STATUS.size))
+            if magic != 0x52444631 or generated > count or proc.poll() is not None:
+                raise WorkerFailure("Invalid worker response.")
+            if cancelled():
+                raise InterruptedError
+            if limit >= 2:
+                vulkan_profile.record_run(profile, workers, generated, time.monotonic()-begin, self.queues)
+            progress(count, count, round(count / max(.001, time.monotonic()-start), 2))
+            success = True
+        finally:
+            done.set()
+            watcher.join()
+            if success:
+                self.timer = threading.Timer(120, self._expire)
+                self.timer.daemon = True
+                self.timer.start()
+            else:
+                self._close()

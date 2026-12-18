@@ -35,6 +35,8 @@ Get-Content C:\Build\fresh-test\checks.jsonl
 
 This creates the native windows offscreen and runs a real short render on every bundled Vulkan model, VapourSynth RIFE and DAIN. Exit code 0 and `passed.txt` indicate success. The NVIDIA-only runtime needs separate hardware testing.
 
-## Source updates
+## Updates
 
-The legacy update ZIP and manifest are for older folder installations. The GitHub Releases button in standalone builds opens the official release page. The app never asks for a GitHub token.
+Setup checks for complete EXE updates using the pinned GitHub repository and verifies the GitHub asset digest. A private release needs an authenticated GitHub CLI. The old source-only updater remains available for compatible source trees. Older folder builds have a fixed allowlist that omits new modules, so migrate those installations with the standalone EXE.
+
+See [the Vulkan build notes](../native/README.md) when changing the native worker.

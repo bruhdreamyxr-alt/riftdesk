@@ -23,8 +23,10 @@ import time
 from urllib.parse import parse_qs, quote, urlsplit
 import webbrowser
 
-from engine import interpolate, interpolate_vs, vulkan_threads, _frame_header, _regular
-from latest import interpolate_latest, usable, unavailable_reason
+from engine import interpolate, vulkan_threads, _frame_header, _regular
+from latest import interpolate_latest, usable, unavailable_reason, tensorrt_unavailable_reason
+from vulkan_stream import VulkanWorker, WorkerFailure
+from vs_stream import vapoursynth_stream
 from pipeline import (FACTORS, MAX_OUTPUT_FPS, MAX_OUTPUT_FRAMES, probe, decode,
                       encode, system_resources, video_workers, FrameStream, output_frames, cut_holds)
 
@@ -118,8 +120,8 @@ class Job:
         self.id = secrets.token_hex(10)
         self.name = clean(Path(filename).stem)
         self.model_key = model
-        if model in {"v426cuda", "rifevs", "dain"}:
-            self.model = {"v426cuda": "RIFE v4.26 · CUDA", "rifevs": "RIFE v4.26 (NCNN/VS)",
+        if model in {"v426cuda", "v426trt", "rifevs", "dain"}:
+            self.model = {"v426trt": "RIFE v4.26 · TensorRT", "v426cuda": "RIFE v4.26 · CUDA", "rifevs": "RIFE v4.26 (NCNN/VS)",
                           "dain": "DAIN (NCNN)"}[model]
         else:
             self.model = model_label(model) + " · Vulkan"
@@ -182,6 +184,8 @@ class App:
         self.vulkan_choices.update({key: (self.rife426, path) for key, path in self.variants.items()})
         self.practical = args.practical.resolve()
         self.cuda426 = bool(usable(self.practical))
+        self.trt_reason = tensorrt_unavailable_reason(self.practical)
+        self.native = VulkanWorker(ROOT)
         ncnn = ROOT / "bin" / "dain" / ("dain-ncnn-vulkan.exe" if os.name == "nt" else "dain-ncnn-vulkan")
         if not ncnn.is_file():
             for folder in ("dain-ncnn-vulkan-20210210-windows", "dain-ncnn-vulkan-20220728-windows"):
@@ -236,6 +240,9 @@ class App:
                       for key in self.variants),
                     {"id": "v426cuda", "label": "RIFE v4.26", "backend": "CUDA / Practical-RIFE", "factors": list(FACTORS),
                      "available": self.cuda426, "detail": self.latest_reason},
+                    {"id": "v426trt", "label": "RIFE v4.26", "backend": "NVIDIA / TensorRT",
+                     "available": not self.trt_reason, "factors": list(FACTORS), "gpuOnly": True,
+                     "detail": self.trt_reason or "Checks model precision, with PyTorch fallback."},
                     {"id": "rifevs", "label": "RIFE v4.26", "backend": "NCNN / VapourSynth",
                      "factors": list(FACTORS), "available": self.vs_ready, "gpuOnly": True,
                      "detail": "Requires native VSPipe, IMWRI and the RIFE Vulkan plugin with model 72. See START-HERE.md."},
@@ -250,7 +257,7 @@ class App:
             raise QueueFull("Choose one of the supported 2× to 16× multipliers.")
         if not self.ffmpeg or not self.ffprobe:
             raise QueueFull("FFmpeg and ffprobe are required. Follow START-HERE.md, then restart.")
-        if model not in self.vulkan_choices and model not in {"v426cuda", "rifevs", "dain"}:
+        if model not in self.vulkan_choices and model not in {"v426cuda", "v426trt", "rifevs", "dain"}:
             raise QueueFull("Choose an available interpolation model.")
         if model == "v46" and not (self.rife and self.model):
             raise QueueFull("RIFE v4.6 Vulkan isn't set up. See START-HERE.md.")
@@ -258,6 +265,10 @@ class App:
             raise QueueFull("RIFE v4.26 Vulkan needs the matching TNTwise binary and model folder. See START-HERE.md.")
         if model == "v426cuda" and not self.cuda426:
             raise QueueFull(self.latest_reason)
+        if model == "v426trt" and self.trt_reason:
+            raise QueueFull(self.trt_reason)
+        if model in {"v426cuda", "v426trt"} and gpu == -1:
+            raise QueueFull("This backend requires an NVIDIA GPU.")
         if model in {"rifevs", "dain"} and gpu == -1:
             raise QueueFull("This backend requires a Vulkan GPU. Choose Auto or a GPU index.")
         if model == "rifevs" and not self.vs_ready:
@@ -357,7 +368,7 @@ class App:
             workers = video_workers(width, height, cpus, avail_mib)
             info["cpu_threads"] = workers
             available_bytes = None if avail_mib is None else avail_mib * 1024 ** 2
-            threads = (None if job.model_key == "v426cuda" else
+            threads = (None if job.model_key in {"v426cuda", "v426trt"} else
                        vulkan_threads(width, height, job.gpu, cpus=cpus, available_bytes=available_bytes))
             self.change(job, sourceFps=round(float(fps), 3), targetFps=round(float(final_fps), 3),
                         sourceRate=str(fps), targetRate=str(final_fps), vulkanThreads=threads,
@@ -399,8 +410,13 @@ class App:
                 measured = (round(float(throughput), 2) if isinstance(throughput, (int, float))
                             and math.isfinite(throughput) and throughput > 0 else None)
                 eta = round((count - done) / measured, 1) if measured else None
+                if done == count and info.get("stream") is not None:
+                    self.change(job, status="encoding", message="Finishing the MP4")
                 self.change(job, frames=done, totalFrames=count, processingFps=measured, eta=eta,
                             progress=round(16 + done * 68 / count, 1))
+
+            def warning(reason):
+                self.change(job, warnings=job.warnings + [str(reason)[:200]])
 
             def synthesize(encoder=None):
                 def stop_render():
@@ -409,12 +425,11 @@ class App:
                         encoder.result()
                     return stop()
 
-                if job.model_key == "v426cuda":
+                if job.model_key in {"v426cuda", "v426trt"}:
                     actual = interpolate_latest(self.practical, decoded, rendered, n, job.factor, job.gpu,
-                                                processed, stop, timeout=7200, quality="high" if job.quality == "lossless rgb" else job.quality)
-                elif job.model_key == "rifevs":
-                    actual = interpolate_vs(self.vspipe, self.vs_plugin, self.vs_model, decoded,
-                                            rendered, n, job.factor, fps, job.gpu, threads, processed, stop)
+                                                processed, stop, timeout=7200, quality=job.quality,
+                                                backend="tensorrt" if job.model_key == "v426trt" else "cuda",
+                                                on_warning=warning)
                 elif job.model_key == "dain":
                     dain_threads = threads.split(":")
                     dain_threads[1] = "1"
@@ -443,7 +458,33 @@ class App:
             self.change(job, overlap=overlap)
             check_output_drive = True
             next_disk = 0.0
-            if overlap:
+            raw = None
+            if job.model_key == "v426" and (avail_mib or 0) >= 2048 and width * height <= 2560 * 1440:
+                raw = self.native.prepare(self.model426, decoded, width, height, n, count, job.gpu,
+                    threads, holds, cuts, processed, stop,
+                    lambda workers: self.change(job, vulkanThreads=f"1:{workers}:1"))
+            elif job.model_key == "rifevs":
+                raw = vapoursynth_stream(self.vspipe, self.vs_plugin, self.vs_model, decoded,
+                    rendered, n, job.factor, fps, job.gpu, threads, processed, stop, cuts=cuts)
+            if raw is not None:
+                info["stream"] = raw
+                self.change(job, overlap=True, scratchEstimateBytes=png_bytes,
+                            warnings=[w for w in job.warnings if not w.startswith("Temporary images")])
+                try:
+                    encode(self.ffmpeg, job.input, rendered, target, info, job.factor, job.quality,
+                           count, lambda _: None, stop)
+                except WorkerFailure as exc:
+                    if stop():
+                        raise InterruptedError
+                    warning(exc)
+                    info.pop("stream", None)
+                    self.change(job, overlap=overlap, scratchEstimateBytes=scratch_estimate,
+                                vulkanThreads=threads)
+                    raw = None
+                else:
+                    stage_done("interpolate_and_encode", phase_started)
+                    self.change(job, frames=count)
+            if raw is None and overlap:
                 def check_frame(path):
                     st = path.lstat()
                     if not _regular(st) or st.st_size > 512 * 1024**2 or _frame_header(path) != (width, height):
@@ -466,7 +507,7 @@ class App:
                         future.result()
                     finally:
                         stream.abort.set()
-            else:
+            elif raw is None:
                 synthesize()
                 for index, original in holds.items():
                     if stop():
@@ -485,7 +526,8 @@ class App:
                 encode(self.ffmpeg, job.input, rendered, target, info, job.factor, job.quality,
                        count, enc_progress, stop)
             # With overlap this is the final encoder drain after interpolation.
-            stage_done("encode", phase_started)
+            if raw is None:
+                stage_done("encode", phase_started)
             enc = info.get("encoder_used")
             message = ("Export complete · AMD AMF" if enc == "h264_amf" else
                        "Export complete · software H.264 fallback" if info.get("encoder_fallback") else "Export complete")
@@ -521,6 +563,7 @@ class App:
                     job.cancel.set()
         self.ready.put(None)
         self.worker.join(6)
+        self.native.close()
 
 
 class Server(ThreadingHTTPServer):
@@ -653,7 +696,7 @@ class Handler(BaseHTTPRequestHandler):
                 raise ValueError("Choose a supported video file such as MP4, MOV, or MKV.")
             model, quality, gpu, factor, audio = (get("model", "v46"), get("quality", "balanced"), get("gpu", "auto"),
                                                 get("factor", "2"), get("audio", "1"))
-            if (model not in app.vulkan_choices and model not in {"v426cuda", "rifevs", "dain"}) or quality not in COLORS or factor not in _FACTOR_TEXT or audio not in {"0", "1"}:
+            if (model not in app.vulkan_choices and model not in {"v426cuda", "v426trt", "rifevs", "dain"}) or quality not in COLORS or factor not in _FACTOR_TEXT or audio not in {"0", "1"}:
                 raise ValueError("Choose a valid model, multiplier, and encoding preset.")
             if gpu != "auto" and not re.fullmatch(r"[0-9]|1[0-5]", gpu):
                 raise ValueError("GPU must be Auto or a device index from 0 to 15.")

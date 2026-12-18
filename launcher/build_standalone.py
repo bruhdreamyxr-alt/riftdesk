@@ -15,6 +15,7 @@ HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent
 APP = ("RiftDesk.pyw", "VERSION", "README.md", "START-HERE.md", "CUDA-SETUP.md",
        "app.py", "desktop.py", "engine.py", "latest.py", "pipeline.py", "rife_dependency.py",
+       "installed_updates.py", "nvidia_rife.py", "vulkan_profile.py", "vulkan_stream.py", "vs_stream.py",
        "updates.py", "updates.json", "Samples/RiftDesk Demo 12fps.mp4")
 GITHUB_MAX = 2**31
 
@@ -36,7 +37,7 @@ def collect(payload, scratch):
     expected = inventory()
     if set(files).difference(APP, {"verify_bundle.py"}) != set(expected):
         raise ValueError("Staging must match the approved dependency inventory.")
-    required = ("bin/ffmpeg.exe", "bin/ffprobe.exe", "bin/rife-ncnn-vulkan.exe",
+    required = ("bin/vulkan426/rift-vulkan.exe", "bin/ffmpeg.exe", "bin/ffprobe.exe", "bin/rife-ncnn-vulkan.exe",
                 "bin/vulkan426/rife-ncnn-vulkan.exe", "bin/dain/dain-ncnn-vulkan.exe",
                 "bin/vapoursynth/vspipe.exe", "bin/vapoursynth/imwri.dll",
                 "bin/vapoursynth/librife_windows_x86-64.dll", "Practical-RIFE/train_log/flownet.pkl")
@@ -80,6 +81,7 @@ def build(payload, exe):
     with tempfile.TemporaryDirectory(dir=exe.parent) as stage:
         folder = Path(stage)
         files = collect(payload, folder)
+        expected = inventory()
         rows = []
         total = 0
         for name, path in sorted(files.items()):
@@ -89,12 +91,12 @@ def build(payload, exe):
             if name in expected and (sha, size) != expected[name]:
                 raise ValueError("Unknown dependency: " + name)
             rows.append(f"{sha}\t{size}\t{name}")
-        inventory = folder / "Files.txt"
-        inventory.write_text(str(total) + "\n" + "\n".join(rows) + "\n", encoding="utf-8")
+        table = folder / "Files.txt"
+        table.write_text(str(total) + "\n" + "\n".join(rows) + "\n", encoding="utf-8")
         draft = folder / "RiftDesk.exe"
         subprocess.run([str(compiler), "/nologo", "/target:winexe", "/platform:x64", "/optimize+",
                         "/utf8output", "/r:System.IO.Compression.dll", "/r:System.Windows.Forms.dll",
-                        "/r:System.Drawing.dll", f"/resource:{inventory},Files", f"/out:{draft}",
+                        "/r:System.Drawing.dll", f"/resource:{table},Files", f"/out:{draft}",
                         str(HERE / "Standalone.cs")], check=True)
         with ZipFile(draft, "a", compression=ZIP_DEFLATED, compresslevel=4) as archive:
             for name, path in sorted(files.items()):
@@ -105,7 +107,7 @@ def build(payload, exe):
             if package.testzip() is not None:
                 raise ValueError("Corrupt release archive.")
         draft.replace(exe)
-        shutil.copyfile(inventory, exe.with_suffix(".files.txt"))
+        shutil.copyfile(table, exe.with_suffix(".files.txt"))
         print(f"{len(files)} files, {total:,} unpacked, {exe.stat().st_size:,} packaged. SHA-256 {digest(exe)}")
 
 

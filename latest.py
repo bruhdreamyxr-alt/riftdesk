@@ -28,10 +28,12 @@ from zipfile import ZipFile
 # See CUDA-SETUP.md for public digest references and trust limitations.
 _SHA256 = "45c7f74156704769dc9f85cfcaf8552e1e926f9399dcfa3a553dee88fac6f53f"
 _SIZE = 24_636_301
-# Keep this isolated worker runnable with python -I (no app-directory imports).
+# Keep this isolated worker runnable with python -I.
 # A regression test checks these bounds against the public pipeline constants.
 _FACTORS = (2, 3, 4, 5, 6, 8, 10, 12, 16)
 _MAX_OUTPUT_FRAMES = 60_000
+_QUALITY = ("fast", "balanced", "high", "lossless rgb")
+_BACKENDS = ("cuda", "tensorrt")
 
 
 def _valid_grid(count: int, factor: int) -> bool:
@@ -66,6 +68,32 @@ CUDA_SHA256 = "a62161263a33252e8f6f62e92ba2277132a0330247f464807b925751b78207ad"
 
 def portable_runtime():
     return Path(os.environ.get("LOCALAPPDATA", tempfile.gettempdir())) / "RiftDesk" / "CUDA" / CUDA_SHA256[:16]
+
+
+def trt_packages():
+    return portable_runtime().parents[1] / "TensorRT" / "py311-cu13"
+
+
+def tensorrt_unavailable_reason(checkout: Path) -> str:
+    """Static check only. Test imports, driver, engine and parity in the child."""
+    reason = unavailable_reason(checkout)
+    if reason:
+        return reason
+    if packaged(checkout):
+        missing = [p for p in ("onnx", "tensorrt") if not (trt_packages() / p / "__init__.py").is_file()]
+    else:
+        missing = [p for p in ("onnx", "tensorrt") if find_spec(p) is None]
+    if missing:
+        return "Optional NVIDIA TensorRT 10 and ONNX packages needed. See CUDA-SETUP.md."
+    return ""
+
+
+def _nvidia_module():
+    from importlib.util import module_from_spec, spec_from_file_location
+    spec = spec_from_file_location("nvidia_rife", Path(__file__).resolve().with_name("nvidia_rife.py"))
+    module = module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
 
 
 def portable_install(path, progress, cancelled):
@@ -190,8 +218,9 @@ def _render(source: Path, output: Path, count: int, factor: int, read, predict, 
 
 
 def _worker(checkout: Path, source: Path, output: Path, count: int, factor: int,
-            gpu: int, quality: str) -> int:
-    if not _valid_grid(count, factor) or not 0 <= gpu <= 63 or quality not in {"fast", "balanced", "high"}:
+            gpu: int, quality: str, backend: str = "cuda") -> int:
+    if (not _valid_grid(count, factor) or not 0 <= gpu <= 63 or quality not in _QUALITY
+            or backend not in _BACKENDS):
         print("RD_ERROR setup", flush=True)
         return 2
     stage = "setup"
@@ -237,8 +266,26 @@ def _worker(checkout: Path, source: Path, output: Path, count: int, factor: int,
         model.eval()
         model.device()
         stage = "runtime"
-        mixed = quality == "fast" and torch.cuda.get_device_capability(gpu)[0] >= 7
+        fast = quality == "fast" and backend == "cuda"
+        mixed = fast and torch.cuda.get_device_capability(gpu)[0] >= 7
         spec = {}
+
+        def warning(reason):
+            print(f"RD_FALLBACK {reason}", flush=True)
+
+        if backend == "tensorrt":
+            if packaged(checkout):
+                sys.path.append(str(trt_packages()))
+            torch.backends.cudnn.allow_tf32 = False
+            torch.backends.cuda.matmul.allow_tf32 = False
+        try:
+            from model.warplayer import warp
+            inference = _nvidia_module().GuardedInference(
+                torch, model, warp, spec, backend, quality, _SHA256,
+                trt_packages().parent / "engines", warning)
+        except (ImportError, OSError, AttributeError):
+            warning("runtime")
+            inference = None
 
         def read(path):
             # Decode via a Python file read so Windows Unicode paths work even
@@ -248,7 +295,7 @@ def _worker(checkout: Path, source: Path, output: Path, count: int, factor: int,
                 raise OSError
             h, w = img.shape[:2]
             if not spec:
-                scale = 0.5 if quality == "fast" and max(h, w) >= 2560 else 1.0
+                scale = 0.5 if fast and max(h, w) >= 2560 else 1.0
                 step = int(128 / scale)
                 spec.update(h=h, w=w, scale=scale, pad=(0, -w % step, 0, -h % step))
             if (h, w) != (spec["h"], spec["w"]):
@@ -264,9 +311,12 @@ def _worker(checkout: Path, source: Path, output: Path, count: int, factor: int,
             return frame[1]
 
         def predict(left, right, t):
-            result = model.inference(tensor(left), tensor(right), t, spec["scale"])
-            result = result[0, :, :spec["h"], :spec["w"]]
-            return result.clamp(0, 1).mul(255).round().byte().permute(1, 2, 0).contiguous().cpu().numpy()
+            if inference is None:
+                result = model.inference(tensor(left), tensor(right), t, spec["scale"])
+                result = result[0, :, :spec["h"], :spec["w"]].clamp(0, 1).mul(255).round()
+            else:
+                result = inference(tensor(left), tensor(right), t)
+            return result.byte().permute(1, 2, 0).contiguous().cpu().numpy()
 
         def write(img, path):
             ok, png = cv2.imencode(".png", cv2.cvtColor(img, cv2.COLOR_RGB2BGR),
@@ -300,7 +350,8 @@ def _worker(checkout: Path, source: Path, output: Path, count: int, factor: int,
 
 def interpolate_latest(checkout: Path, source_dir: Path, output_dir: Path, frame_count: int,
                        factor: int, gpu: int | None, progress, cancelled, *,
-                       timeout: float = 7200, quality: str = "balanced") -> int:
+                       timeout: float = 7200, quality: str = "balanced",
+                       backend: str = "cuda", on_warning=None) -> int:
     """Run one isolated CUDA worker, returning the number of completed frames.
 
     progress(completed, total, measured_output_fps) counts all delivered frames,
@@ -313,11 +364,11 @@ def interpolate_latest(checkout: Path, source_dir: Path, output_dir: Path, frame
     if gpu is None:
         gpu = 0
     if (not _valid_grid(frame_count, factor) or type(gpu) is not int or not 0 <= gpu <= 63
-            or quality not in {"fast", "balanced", "high"} or not math.isfinite(timeout) or timeout <= 0):
+            or quality not in _QUALITY or backend not in _BACKENDS or not math.isfinite(timeout) or timeout <= 0):
         raise ValueError("Invalid CUDA interpolation settings.")
     checkout = Path(checkout).resolve()
     source, output = Path(source_dir).resolve(), Path(output_dir).resolve()
-    reason = unavailable_reason(checkout)
+    reason = (tensorrt_unavailable_reason if backend == "tensorrt" else unavailable_reason)(checkout)
     if reason:
         raise ValueError(reason)
     if not source.is_dir() or source == output or not _path(source, 1).is_file():
@@ -330,18 +381,25 @@ def interpolate_latest(checkout: Path, source_dir: Path, output_dir: Path, frame
     env["TORCH_FORCE_WEIGHTS_ONLY_LOAD"] = "1"
     python = str(portable_runtime() / "python.exe") if packaged(checkout) else sys.executable
     args = [python, "-I", "-B", "-u", str(Path(__file__).resolve()), "--worker",
-            str(checkout), str(source), str(output), str(frame_count), str(factor), str(gpu), quality]
+            str(checkout), str(source), str(output), str(frame_count), str(factor), str(gpu), quality, backend]
     total = frame_count * factor
-    state = {"frames": 0, "error": "runtime"}
+    state = {"frames": 0, "error": "runtime", "building": False, "warning": ""}
 
     def consume(pipe):
         with pipe:
             for line in iter(lambda: pipe.readline(512), b""):
                 words = line.strip().split()
+                if words == [b"RD_BUILD"]:
+                    state["building"] = True
+                    continue
                 if len(words) != 2:
                     continue
                 if words[0] == b"RD_FRAME" and words[1].isdigit():
                     state["frames"] = max(state["frames"], min(total, int(words[1])))
+                elif words[0] == b"RD_FALLBACK":
+                    name = "TensorRT" if backend == "tensorrt" else "CUDA feature cache"
+                    reason = "failed its pixel check" if words[1] == b"parity" else "was unavailable"
+                    state["warning"] = f"{name} {reason}. Using original PyTorch inference."
                 elif words[0] == b"RD_ERROR":
                     key = words[1].decode("ascii", "ignore")
                     if key in _ERRORS:
@@ -371,6 +429,9 @@ def interpolate_latest(checkout: Path, source_dir: Path, output_dir: Path, frame
                     elapsed = max(0.001, now - recent[0][0])
                     progress(n, total, (n - recent[0][1]) / elapsed)
                 last = n
+            elif state["building"] and n <= 1:
+                if now - recent[-1][0] > 900:
+                    raise RuntimeError("TensorRT engine setup exceeded 15 minutes. Try the CUDA backend.")
             elif now - recent[-1][0] > 180:
                 raise RuntimeError("CUDA stopped producing frames for 3 minutes. Check the GPU and free disk space.")
             try:
@@ -387,6 +448,8 @@ def interpolate_latest(checkout: Path, source_dir: Path, output_dir: Path, frame
         raise InterruptedError("Cancelled.")
     if proc.returncode or state["frames"] != total:
         raise RuntimeError(_ERRORS[state["error"]])
+    if state["warning"] and on_warning:
+        on_warning(state["warning"])
     for i in range(1, total + 1):
         if i % 128 == 0 and cancelled():
             raise InterruptedError("Cancelled.")
@@ -398,7 +461,7 @@ def interpolate_latest(checkout: Path, source_dir: Path, output_dir: Path, frame
 
 
 if __name__ == "__main__":
-    if len(sys.argv) != 9 or sys.argv[1] != "--worker":
+    if len(sys.argv) != 10 or sys.argv[1] != "--worker":
         raise SystemExit("Launch RiftDesk using its normal launcher.")
     raise SystemExit(_worker(Path(sys.argv[2]), Path(sys.argv[3]), Path(sys.argv[4]),
-                             int(sys.argv[5]), int(sys.argv[6]), int(sys.argv[7]), sys.argv[8]))
+                             int(sys.argv[5]), int(sys.argv[6]), int(sys.argv[7]), sys.argv[8], sys.argv[9]))

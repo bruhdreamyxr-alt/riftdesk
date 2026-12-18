@@ -23,6 +23,7 @@ import threading
 import time
 
 from pipeline import FACTORS, MAX_OUTPUT_FRAMES
+import vulkan_profile
 
 
 _FRAME = re.compile(r"([0-9]{8})\.png")
@@ -141,6 +142,7 @@ class _Meter:
         self._lock = threading.Lock()
         self._next = 1
         self.error = ""
+        self.queues = {}
 
     def mark(self, idx: int) -> None:
         if not 0 < idx < len(self._seen):
@@ -166,6 +168,10 @@ class _Meter:
                 match = _DONE.search(line)
                 if match:
                     self.mark(int(match[1]))
+                    continue
+                device = vulkan_profile.parse_queue(line)
+                if device:
+                    self.queues[device[0]] = device[1]
                     continue
                 low = line.lower()
                 if b"invalid gpu device" in low:
@@ -383,15 +389,34 @@ def interpolate(
     dimensions = _sequence(source, frame_count, cancelled, sizes=sizes)
 
     def run(inputs, outputs, total, publish=None):
+        tuned = threads
+        profile = None
+        if reuse and not dain and gpu != -1:
+            read, limit, write = map(int, threads.split(":"))
+            # Repacked and custom grids have different amounts of GPU work.
+            # Honor queue limits there too, but don't use them for calibration.
+            if publish is None and target == frame_count * factor and limit == 2:
+                profile = ("cli", executable, model, gpu, dimensions, factor)
+                generated = (frame_count - 1) * (factor - 1)
+                workers = vulkan_profile.select_threads(profile, limit, vulkan_profile.known_queues(gpu),
+                                                         frames=generated)
+            else:
+                workers = min(limit, vulkan_profile.known_queues(gpu) or limit)
+            tuned = f"{read}:{workers}:{write}"
         args = [str(executable), "-v", "-i", str(inputs), "-o", str(outputs), "-n", str(total),
-                "-m", str(model), "-f", "%08d.png", "-j", threads]
+                "-m", str(model), "-f", "%08d.png", "-j", tuned]
         if gpu is not None:
             args.extend(("-g", str(gpu)))
         if dain:
             args.extend(("-t", "256"))
-        return _run_backend(args, executable.parent, outputs, dimensions, total,
-                            progress if publish is None else lambda *_: None,
-                            cancelled, timeout, label, publish=publish)
+        started = time.monotonic()
+        result = _run_backend(args, executable.parent, outputs, dimensions, total,
+                              progress if publish is None else lambda *_: None,
+                              cancelled, timeout, label, publish=publish)
+        if profile is not None:
+            vulkan_profile.record_run(profile, workers, generated, time.monotonic() - started,
+                                      vulkan_profile.known_queues(gpu))
+        return result
 
     if sizes is not None:
         plan = _reuse_plan(source, sizes, cuts, target, cancelled)
@@ -400,11 +425,7 @@ def interpolate(
     return run(source, dest, target)
 
 
-def _run_backend(args, cwd, dest, dimensions, target, progress, cancelled, timeout, label, *, publish=None):
-    _check_cancel(cancelled)
-    meter = _Meter(target)
-    progress(0, target, 0.0)
-    start = time.monotonic()
+def _backend_env(cwd):
     env = None
     vs_dlls = cwd / "Lib" / "site-packages" / "vapoursynth"
     if (cwd / "python314._pth").is_file() and (vs_dlls / "vsscript.dll").is_file():
@@ -412,6 +433,15 @@ def _run_backend(args, cwd, dest, dimensions, target, progress, cancelled, timeo
         for key in ("VAPOURSYNTH_EXTRA_PLUGIN_PATH", "VSSCRIPT_PATH", "PYTHONHOME", "PYTHONPATH"):
             env.pop(key, None)
         env["PATH"] = os.pathsep.join(map(str, (vs_dlls, cwd, Path(os.environ["SystemRoot"]) / "System32")))
+    return env
+
+
+def _run_backend(args, cwd, dest, dimensions, target, progress, cancelled, timeout, label, *, publish=None):
+    _check_cancel(cancelled)
+    meter = _Meter(target)
+    progress(0, target, 0.0)
+    start = time.monotonic()
+    env = _backend_env(cwd)
     try:
         proc = subprocess.Popen(args, cwd=cwd, env=env, stdin=subprocess.DEVNULL,
                                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
@@ -463,13 +493,20 @@ def _run_backend(args, cwd, dest, dimensions, target, progress, cancelled, timeo
         raise RuntimeError(meter.error or f"{label} stopped unexpectedly. Check the backend setup and Vulkan driver.")
     _sequence(dest, target, cancelled, dimensions=dimensions)
     _check_cancel(cancelled)
+    if label == "RIFE":
+        vulkan_profile.observe_queues(meter.queues)
     progress(target, target, round(target / elapsed, 2))
     return target
 
 
-def interpolate_vs(vspipe, plugin, model, source, dest, count, factor, fps, gpu, threads,
-                   progress, cancelled, timeout=7200):
+def _vs_script(vspipe, plugin, model, source, dest, count, factor, fps, gpu, threads,
+               cancelled, *, raw=False, cuts=frozenset()):
     _check_cancel(cancelled)
+    if (type(factor) is not int or factor not in FACTORS or type(count) is not int
+            or not 2 <= count <= _MAX_OUTPUT // factor):
+        raise ValueError("Invalid VapourSynth frame count or multiplier.")
+    if gpu is not None and (type(gpu) is not int or not -1 <= gpu <= 15):
+        raise ValueError("Select Auto or a valid GPU index.")
     if gpu == -1:
         raise ValueError("RIFE VapourSynth needs a Vulkan GPU. Choose Auto or a GPU index.")
     vspipe = _path(Path(vspipe), "VSPipe executable", folder=False)
@@ -500,15 +537,36 @@ def interpolate_vs(vspipe, plugin, model, source, dest, count, factor, fps, gpu,
         f"clip = core.imwri.Read({ascii(str(source / '%08d.png'))}, firstnum=1)",
         f"clip = core.std.AssumeFPS(clip, fpsnum={num}, fpsden={den})",
         "clip = core.resize.Point(clip, format=vs.RGBS)",
+    ]
+    # The bundled RIFE filter tests _SceneChangeNext on the left-hand frame.
+    # FFmpeg supplies one-based indices of the first frame of the new shot.
+    before_cuts = sorted(right - 2 for right in cuts if type(right) is int and 2 <= right <= count)
+    if before_cuts:
+        lines.extend([
+            f"before_cuts = frozenset({before_cuts!r})",
+            "original = clip",
+            "marked = core.std.SetFrameProp(original, prop='_SceneChangeNext', intval=1)",
+            "clip = core.std.FrameEval(original, lambda n: marked if n in before_cuts else original, "
+            "clip_src=[original, marked])",
+        ])
+    lines.extend([
         f"clip = core.rife.RIFE(clip, model=72, model_path={ascii(str(model))}, "
-        f"factor_num={factor}, gpu_thread={min(2, int(threads.split(':')[1]))}{gpu_opt})",
+        f"factor_num={factor}, gpu_thread={min(2, int(threads.split(':')[1]))}, sc={bool(before_cuts)}{gpu_opt})",
         f"assert clip.num_frames == {target}, 'unexpected VapourSynth output frame count'",
         "clip = core.resize.Point(clip, format=vs.RGB24)",
-        f"clip = core.imwri.Write(clip, 'PNG', {ascii(str(dest / '%08d.png'))}, "
-        "firstnum=1, quality=85, dither=False, overwrite=False)",
-        "clip.set_output()",
-    ]
+    ])
+    if not raw:
+        lines.append(f"clip = core.imwri.Write(clip, 'PNG', {ascii(str(dest / '%08d.png'))}, "
+                     "firstnum=1, quality=85, dither=False, overwrite=False)")
+    lines.append("clip.set_output()")
     with script.open("x", encoding="utf-8") as handle:
         handle.write("\n".join(lines) + "\n")
-    return _run_backend([str(vspipe), "--requests", "2", str(script), "--"], vspipe.parent,
+    return [str(vspipe), "--requests", "2", str(script), "-" if raw else "--"], vspipe.parent, dest, dims, target
+
+
+def interpolate_vs(vspipe, plugin, model, source, dest, count, factor, fps, gpu, threads,
+                   progress, cancelled, timeout=7200):
+    args, cwd, dest, dims, target = _vs_script(vspipe, plugin, model, source, dest, count,
+                                             factor, fps, gpu, threads, cancelled)
+    return _run_backend(args, cwd,
                         dest, dims, target, progress, cancelled, timeout, "RIFE VapourSynth")

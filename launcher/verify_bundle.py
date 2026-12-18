@@ -33,6 +33,7 @@ def check(folder):
         gui.advanced_window.destroy()
         for tool in (app.ffmpeg, app.ffprobe, app.rife, app.rife426, app.dain, app.vspipe):
             assert tool and Path(tool).resolve().is_relative_to(ROOT) and Path(tool).is_file(), tool
+        assert app.native.exe.is_file()
         assert len(app.vulkan_choices) == 36
         assert app.vs_ready and app.dain_ready
         sample = ROOT / "Samples/RiftDesk Demo 12fps.mp4"
@@ -48,6 +49,8 @@ def check(folder):
                 job.protect_cuts = False
                 app.perform(job)
                 result = {"model": key, "status": job.status, "message": job.message, "frames": job.frames}
+                result["streaming"] = "interpolate_and_encode" in job.stageSeconds
+                result["warnings"] = job.warnings
                 if job.output:
                     props = desktop.probe(app.ffprobe, job.output)
                     result["fps"] = props["fps"]

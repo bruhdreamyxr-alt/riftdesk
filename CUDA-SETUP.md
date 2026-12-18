@@ -4,9 +4,27 @@
 
 Use **RIFE 4.26 · NCNN / Vulkan** for offline rendering with just RiftDesk.exe, including on NVIDIA GPUs. The EXE includes all supported Vulkan models and the Practical-RIFE 4.26 weights.
 
-Only the optional PyTorch backend needs an extra runtime. With a compatible NVIDIA GPU and CUDA 13 driver, download **RiftDesk-CUDA-runtime.zip** from release 0.7.1. In **Setup → Import CUDA ZIP**, select the ZIP as downloaded. RiftDesk verifies SHA-256 before extracting it under %LOCALAPPDATA%/RiftDesk/CUDA. Allow 3.5 GB free in addition to the archive. Select **RIFE v4.26 · CUDA / Practical-RIFE** in Settings. This runtime includes Python 3.11, PyTorch 2.9.1 with CUDA 13.0, torchvision, NumPy and OpenCV.
+Both optional NVIDIA backends use **RiftDesk-CUDA-runtime.zip** from [the latest release](https://github.com/bruhdreamyxr-alt/riftdesk/releases/latest). With a compatible NVIDIA GPU and CUDA 13 driver, open **Setup → Import CUDA ZIP** and select the ZIP as downloaded. RiftDesk verifies SHA-256 before extracting it under %LOCALAPPDATA%/RiftDesk/CUDA. Allow 3.5 GB free in addition to the archive. Select **RIFE v4.26 · CUDA / Practical-RIFE** in Settings. This runtime includes Python 3.11, PyTorch 2.9.1 with CUDA 13.0, torchvision, NumPy and OpenCV.
 
-Imports and CPU model inference were tested. NVIDIA GPU execution still needs testing on NVIDIA hardware.
+CPU checks covered the original and cached models, ONNX export, and ONNX Runtime inference. CUDA and TensorRT execution still need testing on NVIDIA hardware.
+
+## Experimental TensorRT 10 backend
+
+This mode runs the full-size RIFE 4.26 network in FP32. It disables TF32 and does not request reduced precision, even with the Fast video preset. Use the standard Vulkan renderer for offline use with no additional setup.
+
+1. Complete the CUDA ZIP setup and try an ordinary CUDA export first.
+2. Install 64-bit Python 3.11 with pip if needed for this one-time setup. Use the following PowerShell commands to put the optional [NVIDIA TensorRT](https://pypi.org/project/tensorrt-cu13/10.14.1.48/) and [ONNX](https://pypi.org/project/onnx/1.19.1/) packages alongside the portable environment. Allow several GB for dependencies and build caches. Installation requires a network connection.
+
+   ```powershell
+   $packages = Join-Path $env:LOCALAPPDATA "RiftDesk\TensorRT\py311-cu13"
+   py -3.11 -m pip install --target $packages "tensorrt-cu13==10.14.1.48" "onnx==1.19.1" "numpy==2.2.6"
+   ```
+
+3. Restart RiftDesk, select **TensorRT** in Settings and render a short moving clip. For a source checkout, install the same packages into the Python 3.11 CUDA virtual environment using its own pip without the `--target` argument.
+
+The renderer does not install packages or download engines. On first use it exports a fixed-size ONNX graph from the local checkpoint, builds an engine, then caches it under `%LOCALAPPDATA%\RiftDesk\TensorRT\engines`. The build can take several minutes. Different padded resolutions, GPU models and runtime versions can require separate builds. Only use engines created locally. To reclaim space, close RiftDesk and remove its generated `.plan` files in that folder.
+
+RiftDesk compares sample frames against the original PyTorch implementation during the render. Lossless RGB requires exact equality of the checked 8-bit RGB values. For explicitly selected TensorRT with a compressed output preset, each checked channel can differ by at most one 8-bit level and the mean absolute difference must be at most 0.01 levels. A failed check or recoverable engine error switches to the original PyTorch implementation and reports a warning. These are sample checks. They cannot guarantee pixel identity on untested frames or across GPU drivers. For strict reproducibility keep the same backend, model, GPU and driver.
 
 ## Manual setup for a source checkout
 
@@ -62,7 +80,8 @@ Use this route for the **4.26** checkpoint. It is separate from the prebuilt Vul
 
 ## Performance notes
 
-- Fast mode attempts mixed precision on GPUs with CUDA capability 7.0 or newer. For images with a longest edge of at least 2560 pixels it uses 0.5 model scale, retaining the original output dimensions. Balanced and High use the full-size model with float32 input. Try Balanced if Fast creates visible artifacts.
+- RiftDesk reuses each 4.26 input frame's image features across neighboring pairs and timesteps. Flow and blending are recomputed for every generated frame. The CUDA feature cache must match the original implementation on checked pixels in all presets.
+- On the standard CUDA backend, Fast attempts mixed precision on GPUs with CUDA capability 7.0 or newer. For images with a longest edge of at least 2560 pixels it uses 0.5 model scale, retaining the original output dimensions. Balanced, High and Lossless RGB use the full-size model with float32 input.
 - A short warm-up is normal. Processing FPS counts completed output frames (including original samples), not just generated in-between frames. The live rate follows recent writes; the final rate includes worker startup and disk I/O. It is **not** an expected playback rate or a guarantee of speed on your GPU.
 - Use local SSD storage for the working folder. Output holds the final source frame for the final source-frame interval, so 2×, 3× and 4× maintain the original duration. The adapter overlaps frame input and PNG output with inference and reuses original images when possible.
 - If you run out of GPU memory, close other GPU-heavy apps or use a lower-resolution input. A 2× multiplier reduces overall work but does not necessarily lower peak VRAM. For non-NVIDIA hardware use the separate Vulkan instructions.

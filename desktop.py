@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from fractions import Fraction
 from contextlib import suppress
 import math
+from importlib import import_module
 from importlib.util import find_spec
 import os
 from pathlib import Path
@@ -191,6 +192,8 @@ class Desktop:
         self.setup_worker = None
         self.installing = False
         self.update_operation = None
+        self.standalone = (ROOT / "standalone.json").is_file()
+        self.update_helper = "installed_updates" if self.standalone else "updates"
         self.stop_setup = threading.Event()
         self.closing = False
         self.selected = []
@@ -1200,11 +1203,16 @@ class Desktop:
                 self.installing = False
                 self.update_operation = None
                 if self.closing:
+                    if phase == "staged" and self.standalone:
+                        with suppress(OSError):
+                            result.discard()
                     continue
                 if phase == "error":
                     self.notice.set(result)
                     self.setup_contents()
                 elif phase == "offer":
+                    if result is not None:
+                        self.notice.set(f"RiftDesk {result.version} is available.")
                     self.setup_contents()
                     if result is None:
                         self.notice.set("No newer RiftDesk release found.")
@@ -1213,17 +1221,31 @@ class Desktop:
                             "Download RiftDesk update?",
                             f"RiftDesk {result.version} is available (you have {result.current}).\n\n"
                             f"Download and verify the {max(1, round(result.size / 1024 / 1024))} MiB release? "
-                            "Your app files will not change yet.",
+                            + ("The full EXE includes the app, models and bundled tools. "
+                               "You can review the update before installing." if self.standalone else
+                               "Your app files will not change yet."),
                             parent=self.setup_window):
                         self.launch_update("stage", result)
                 elif phase == "staged":
+                    self.notice.set("Download complete. SHA-256 verified." if self.standalone else
+                                    "Update downloaded and verified.")
                     self.setup_contents()
-                    if self.setup_window.winfo_exists() and messagebox.askyesno(
+                    if not self.stop_setup.is_set() and self.setup_window.winfo_exists() and messagebox.askyesno(
                             "Install the verified update?",
+                            f"Test RiftDesk {result.release.version}, replace this EXE and restart automatically?\n\n"
+                            "The bundled models and tools will update too. Your videos will be kept."
+                            if self.standalone else
                             "RiftDesk will close so the update can be applied. Reopen it from "
                             "the same launcher afterward. RIFE tools and output videos are kept.",
                             parent=self.setup_window, icon="question"):
                         self.launch_update("install", result)
+                    elif self.standalone:
+                        try:
+                            result.discard()
+                            self.notice.set("Update cancelled. The current version is unchanged.")
+                        except OSError:
+                            self.notice.set("Update cancelled. Windows could not remove the temporary download.")
+                        self.setup_contents()
                     else:
                         self.notice.set("The update was staged, but not installed.")
                         self.setup_contents()
@@ -1262,14 +1284,14 @@ class Desktop:
             return
         window = self.setup_window = tk.Toplevel(self.root)
         window.title("RiftDesk · Tools and setup")
-        window.geometry("665x475")
+        window.geometry("665x545" if self.standalone else "665x475")
         window.minsize(565, 320)
         window.configure(bg=PANEL, padx=18, pady=13)
         window.transient(self.root)
         self.label(window, "Tools and setup", ("Segoe UI Semibold", 17)).pack(anchor="w", pady=(0, 6))
         self.setup_list = tk.Frame(window, bg=PANEL)
         self.setup_list.pack(fill="x", pady=(3, 8))
-        standalone = (ROOT / "standalone.json").is_file()
+        standalone = self.standalone
         status = ("Choose a model in Settings. Vulkan works on compatible AMD, Intel and NVIDIA GPUs.\n"
                   "The optional PyTorch backend needs NVIDIA CUDA." if standalone else
                   "Radeon: choose RIFE 4.26 Vulkan. CUDA is NVIDIA-only.\n"
@@ -1293,12 +1315,12 @@ class Desktop:
         update_bar = tk.Frame(window, bg=PANEL)
         update_bar.pack(fill="x", pady=(8, 0))
         self.update_button = self.action(update_bar, "Check for updates", lambda: self.launch_update("check"))
-        if standalone:
-            self.update_button.configure(text="GitHub releases", command=lambda: os.startfile(
-                "https://github.com/bruhdreamyxr-alt/riftdesk/releases/latest"))
         self.update_button.pack(side="left")
         if standalone:
-            self.action(update_bar, "Import CUDA ZIP…", self.import_cuda).pack(side="left", padx=7)
+            self.cuda_button = self.action(update_bar, "Import CUDA ZIP…", self.import_cuda)
+            self.cuda_button.pack(side="left", padx=7)
+            self.action(update_bar, "GitHub releases", lambda: os.startfile(
+                "https://github.com/bruhdreamyxr-alt/riftdesk/releases/latest")).pack(side="right")
             self.stop_install.pack(in_=button_bar, side="left", padx=6)
             self.stop_install.configure(text="Cancel")
         self.setup_note = self.label(window, tone=MUTED, font=("Segoe UI", 9), wraplength=550, justify="left")
@@ -1314,7 +1336,7 @@ class Desktop:
                 return
         from latest import portable_install, CUDA_RELEASE
         path = filedialog.askopenfilename(parent=self.setup_window,
-            title="Choose the optional NVIDIA runtime from the 0.7.1 release",
+            title="Choose RiftDesk-CUDA-runtime.zip from the GitHub release",
             initialfile=CUDA_RELEASE, filetypes=[("RiftDesk NVIDIA runtime", "*.zip")])
         if not path:
             return
@@ -1356,14 +1378,16 @@ class Desktop:
             row = tk.Frame(self.setup_list, bg=CARD, padx=8, pady=4)
             row.pack(fill="x", pady=2)
             self.label(row, label).pack(side="left")
-            state = "Found" if available else "Optional · NVIDIA" if "CUDA" in label else "Not installed"
-            self.label(row, state, tone=GOOD if available else MUTED if "CUDA" in label else WARN).pack(side="right")
+            state = "Found" if available else "Optional · NVIDIA" if ("CUDA" in label or "TensorRT" in label) else "Not installed"
+            self.label(row, state, tone=GOOD if available else MUTED if ("CUDA" in label or "TensorRT" in label) else WARN).pack(side="right")
         self.recheck.configure(state="disabled" if self.setup_worker else "normal")
         self.install_button.configure(state="disabled" if self.setup_worker or not find_spec("rife_dependency")
                                       or any(m["id"] == "v426" and m["available"] for m in self.tool_state["models"])
                                       else "normal")
         self.stop_install.configure(state="normal" if self.installing else "disabled")
-        self.update_button.configure(state="disabled" if self.setup_worker or not find_spec("updates") else "normal")
+        self.update_button.configure(state="disabled" if self.setup_worker or not find_spec(self.update_helper) else "normal")
+        if self.standalone:
+            self.cuda_button.configure(state="disabled" if self.setup_worker else "normal")
         self.setup_note.configure(text=self.notice.get())
 
     def rescan(self):
@@ -1427,7 +1451,7 @@ class Desktop:
     def launch_update(self, phase, payload=None):
         if self.setup_worker or self.comparison or self.closing:
             return
-        if not find_spec("updates"):
+        if not find_spec(self.update_helper):
             self.notice.set("This RiftDesk build does not include the update helper.")
             self.setup_contents()
             return
@@ -1442,9 +1466,9 @@ class Desktop:
         self.update_operation = phase
         def worker():
             try:
-                from updates import check_for_update, schedule_install, stage_update
+                helper = import_module(self.update_helper)
                 if phase == "check":
-                    self.events.put(("update", ("offer", check_for_update(ROOT))))
+                    self.events.put(("update", ("offer", helper.check_for_update(ROOT))))
                 elif phase == "stage":
                     last = 0.0
                     def progress(done, total):
@@ -1452,19 +1476,27 @@ class Desktop:
                         now = time.monotonic()
                         if now - last >= .4 or done == total:
                             last = now
-                            percent = f" {100 * done / total:.0f}%" if total else ""
-                            self.events.put(("download", "Downloading and verifying update…" + percent))
-                    plan = stage_update(ROOT, payload, progress, self.stop_setup.is_set)
+                            if self.standalone and total and done == total:
+                                note = "Download complete. Verifying the EXE and SHA-256 digest…"
+                            else:
+                                percent = f" {100 * done / total:.0f}%" if total else ""
+                                note = "Downloading and verifying update…" + percent
+                            self.events.put(("download", note))
+                    plan = helper.stage_update(ROOT, payload, progress, self.stop_setup.is_set)
+                    if self.standalone and self.stop_setup.is_set():
+                        plan.discard()
+                        raise InterruptedError
                     self.events.put(("update", ("staged", plan)))
                 elif phase == "install" and not self.stop_setup.is_set():
-                    schedule_install(payload)
+                    helper.schedule_install(payload)
                     self.events.put(("update", ("accepted", None)))
             except InterruptedError:
                 self.events.put(("update", ("error", "Update download cancelled.")))
-            except (OSError, ValueError, RuntimeError, ImportError) as exc:
+            except Exception as exc:
                 self.events.put(("update", ("error", clean_error(exc))))
         self.notice.set({"check":"Checking for updates…", "stage":"Preparing update download…",
-                         "install":"Starting the verified install helper…"}[phase])
+                         "install":("Testing the new EXE before restart. This can take a minute…"
+                                    if self.standalone else "Starting the verified install helper…")}[phase])
         self.setup_worker = threading.Thread(target=worker, daemon=True, name="RiftDesk update")
         self.setup_worker.start()
         self.control_state()
@@ -1472,6 +1504,10 @@ class Desktop:
 
     def close(self):
         if self.closing:
+            return
+        if self.standalone and self.update_operation == "install":
+            self.notice.set("Waiting for the new app to pass its startup test before restarting…")
+            self.setup_contents()
             return
         app = self.app
         with app.lock:
@@ -1495,8 +1531,9 @@ class Desktop:
                         job.cancel.set()
             if self.importer:
                 self.importer.join()
-            if self.setup_worker:
-                self.setup_worker.join(timeout=5)
+            worker = self.setup_worker
+            if worker:
+                worker.join(timeout=None if self.standalone and self.update_operation == "stage" else 5)
             app.shutdown()
             self.events.put(("shutdown", None))
         threading.Thread(target=finish, daemon=True, name="RiftDesk shutdown").start()

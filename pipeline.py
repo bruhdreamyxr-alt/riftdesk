@@ -314,7 +314,9 @@ def _run(ffmpeg, args, estimate, progress, cancelled, cwd, stage, stream=None):
                 threads.append(t)
             last = 0
             last_tick = time.monotonic()
-            while proc.poll() is None:
+            raw = isinstance(stream, RawFrameStream)
+            # A clean FFmpeg exit can precede validation of the producer's exit.
+            while proc.poll() is None or (raw and proc.returncode == 0 and threads[-1].is_alive()):
                 _cancel(cancelled)
                 now = time.monotonic()
                 frame = state["frames"]
@@ -322,8 +324,14 @@ def _run(ffmpeg, args, estimate, progress, cancelled, cwd, stage, stream=None):
                     last = frame
                     last_tick = now
                     progress(min(99.9, 100.0 * frame / max(1, estimate)))
-                if now - last_tick > 300 and (not stream or stream.ready.is_set()):
+                # Raw producers may be synthesizing frames behind x264's lookahead.
+                if raw:
+                    last_tick = max(last_tick, stream.last_write)
+                if now - last_tick > 300 and (not stream or raw or stream.ready.is_set()):
                     raise ValueError(f"FFmpeg stopped responding while {stage}. Try a shorter or different clip.")
+                if proc.returncode == 0:
+                    threads[-1].join(.15)
+                    continue
                 try:
                     proc.wait(timeout=.15)
                 except subprocess.TimeoutExpired:
@@ -436,6 +444,49 @@ def cut_holds(cuts, frames, count):
     return holds
 
 
+class RawFrameStream:
+    """A restartable source of complete 8-bit frames, one FFmpeg attempt at a time.
+
+    factory(stop_event) must abort any blocking reads when stop_event is set.
+    Exhaustion certifies a clean producer exit. An AMF retry starts a fresh source.
+    """
+
+    def __init__(self, factory, width, height, count, pixel_format="rgb24"):
+        if (pixel_format not in ("rgb24", "gbrp") or
+                any(type(d) is not int or not 1 <= d <= 16384 for d in (width, height)) or
+                width * height > _PIXELS or type(count) is not int or not 2 <= count <= MAX_OUTPUT_FRAMES):
+            raise ValueError("Invalid raw video stream format, dimensions or length.")
+        self.factory, self.pixel_format = factory, pixel_format
+        self.width, self.height, self.count = width, height, count
+        self.ready = threading.Event()
+        self.last_write = 0.0
+
+    def write_to(self, pipe, finished):
+        self.ready.clear()
+        size = self.width * self.height * 3
+        frames = iter(self.factory(finished))
+        written = 0
+        try:
+            for image in frames:
+                if finished.is_set():
+                    return
+                if written >= self.count or memoryview(image).nbytes != size:
+                    raise ValueError("Unexpected raw video frame length or count.")
+                if pipe.write(image) != size:
+                    raise BrokenPipeError("FFmpeg stopped receiving frames.")
+                written += 1
+                self.last_write = time.monotonic()
+        finally:
+            close = getattr(frames, "close", None)
+            if close is not None:
+                close()
+        if finished.is_set():
+            return
+        if written != self.count:
+            raise ValueError("The raw video stream ended before all frames arrived.")
+        self.ready.set()
+
+
 class FrameStream:
     """Feed completed PNGs in order, with one bounded buffer and no partial publication."""
 
@@ -492,7 +543,14 @@ def encode(ffmpeg: str, source: Path, output_dir: Path, target: Path, info: dict
                "-framerate", f"{rate.numerator}/{rate.denominator}", "-start_number", "1",
                "-start_number_range", "1", "-threads", str(workers["encodeRead"]), "-max_pixels", str(_PIXELS),
                "-i", "%08d.png"]
-    if stream:
+    if isinstance(stream, RawFrameStream):
+        if (stream.width, stream.height, stream.count) != (info["width"], info["height"], frame_count):
+            raise ValueError("Raw stream dimensions or length do not match the video.")
+        command = ["-filter_threads", str(workers["filters"]), "-f", "rawvideo",
+                   "-pixel_format", stream.pixel_format, "-video_size", f"{stream.width}x{stream.height}",
+                   "-framerate", f"{rate.numerator}/{rate.denominator}", "-threads", "1",
+                   "-max_pixels", str(_PIXELS), "-i", "pipe:0"]
+    elif stream:
         command = ["-filter_threads", str(workers["filters"]), "-f", "image2pipe",
                    "-framerate", f"{rate.numerator}/{rate.denominator}", "-codec:v", "png",
                    "-probesize", "32", "-analyzeduration", "1", "-threads", str(workers["encodeRead"]),
@@ -553,7 +611,10 @@ def encode(ffmpeg: str, source: Path, output_dir: Path, target: Path, info: dict
                 _cancel(cancelled)
                 staged.unlink(missing_ok=True)
                 info["encoder_fallback"] = True
-        if stream:
+        if isinstance(stream, RawFrameStream):
+            if not stream.ready.is_set():
+                raise ValueError("The raw video stream did not finish successfully.")
+        elif stream:
             while not stream.ready.wait(.05):
                 _cancel(cancelled)
             if _count(folder, cancelled) != frame_count:

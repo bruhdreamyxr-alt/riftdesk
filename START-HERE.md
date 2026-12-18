@@ -1,7 +1,7 @@
 # RiftDesk Desktop · Windows
 
-1. Download [RiftDesk.exe](https://github.com/bruhdreamyxr-alt/riftdesk/releases/latest/download/RiftDesk.exe) for Windows x64. Double-click the EXE. First launch verifies and prepares a local app cache under %LOCALAPPDATA%/RiftDesk/Builds. Allow 1.5 GB for the cache plus space for videos.
-2. The EXE includes Python, Tcl/Tk, FFmpeg, ffprobe, 36 RIFE v4 Vulkan models, VapourSynth with IMWRI and RIFE, DAIN, and the Practical-RIFE 4.26 checkpoint. Use Vulkan with a compatible AMD, Intel or NVIDIA GPU and driver. Only the separate NVIDIA PyTorch backend needs the [optional CUDA runtime](CUDA-SETUP.md).
+1. Download [RiftDesk.exe](https://github.com/bruhdreamyxr-alt/riftdesk/releases/latest/download/RiftDesk.exe) for Windows x64. Double-click the EXE. Choose **Install RiftDesk** to install under %LOCALAPPDATA%/Programs/RiftDesk and add it to Start and Installed apps. Choose **Run portable** to run without installation, or pass `--portable` to skip the prompt. First launch verifies and prepares a local app cache under %LOCALAPPDATA%/RiftDesk/Builds. Allow 1.5 GB for the cache plus space for videos.
+2. The EXE includes Python, Tcl/Tk, FFmpeg, ffprobe, 36 RIFE v4 Vulkan models, VapourSynth with IMWRI and RIFE, DAIN, and the Practical-RIFE 4.26 checkpoint. Use Vulkan with a compatible AMD, Intel or NVIDIA GPU and driver. The optional NVIDIA PyTorch and TensorRT backends require the [optional CUDA runtime](CUDA-SETUP.md).
 3. Choose **Setup → Sample clip** or add a clip of your own. Start with **RIFE 4.26 Vulkan**, **2×**, **Auto GPU**, and **Lossless RGB**. Choose **Fast** for a smaller, more widely compatible file. The demo should export at **24 fps**.
 
 ## Running a source checkout
@@ -31,6 +31,14 @@ Start a source build with `py -B desktop.py`. These manual dependencies are for 
 ## Updating
 
 For the standalone app, choose **Setup → GitHub releases**, download the latest RiftDesk.exe and open it.
+
+## Updates and removal
+
+In the installed or portable EXE, open **Setup → Check for updates**. Allow the download, then confirm installation. RiftDesk checks GitHub’s SHA-256 digest, checks the version, runs a startup test and replaces the current EXE. It restarts automatically. The new EXE includes its matching runtime, models and tools. If startup fails, the updater attempts to restore the previous EXE. Keep room for a second download, backup and expanded cache. Old caches can remain after upgrades. The optional NVIDIA runtime and external TensorRT packages are separate.
+
+For private releases, install GitHub CLI in its standard Windows location and sign in once with `gh auth login` using an account with access. Offline rendering needs no login. The 0.7.1 standalone EXE requires a one-time manual download of 0.8.0.
+
+To uninstall, open Windows Settings → Apps → Installed apps → RiftDesk → Uninstall. Videos, settings and optional CUDA files are retained.
 
 For older folder installations, open **Setup → Check for updates** in RiftDesk to check the pinned private GitHub repository. RiftDesk uses the account already signed in to **GitHub CLI**. Sign in with `gh auth login` in a terminal if you're not signed in; RiftDesk never asks you for a token. Download and install only after the app asks, then reopen RiftDesk. App files update separately from your launcher, exports, settings, and AI models. If you installed a copy before 0.4 and still use the old shortcut, use the Windows Start menu to open the EXE edition once it is installed.
 
