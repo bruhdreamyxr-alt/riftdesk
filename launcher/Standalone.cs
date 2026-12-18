@@ -3,9 +3,11 @@
 using System;
 using System.Diagnostics;
 using System.Drawing;
+using System.Drawing.Drawing2D;
 using System.IO;
 using System.IO.Compression;
 using System.Reflection;
+using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text;
 using System.Threading;
@@ -37,6 +39,7 @@ internal static class Standalone
             null, shell, new object[] { Shortcut });
         var type = link.GetType();
         type.InvokeMember("TargetPath", BindingFlags.SetProperty, null, link, new object[] { Installed });
+        type.InvokeMember("IconLocation", BindingFlags.SetProperty, null, link, new object[] { Installed + ",0" });
         type.InvokeMember("WorkingDirectory", BindingFlags.SetProperty, null, link,
             new object[] { Path.GetDirectoryName(Installed) });
         type.InvokeMember("Save", BindingFlags.InvokeMethod, null, link, null);
@@ -139,26 +142,11 @@ internal static class Standalone
         using (var input = File.OpenRead(file)) return Hash(input) == expected;
     }
 
-    static void Restore(string root, bool quiet) {
+    static void Restore(string root, Action<int,string> report) {
         Directory.CreateDirectory(root);
         using (var input = File.OpenRead(Self.Location))
         using (var archive = new ZipArchive(input, ZipArchiveMode.Read))
-        using (var reader = new StreamReader(Self.GetManifestResourceStream("Files")))
-        using (var dialog = new Form()) {
-            var bar = new ProgressBar { Left = 22, Top = 63, Width = 380, Height = 12 };
-            if (!quiet) {
-                dialog.ClientSize = new Size(425, 103);
-                dialog.StartPosition = FormStartPosition.CenterScreen;
-                dialog.FormBorderStyle = FormBorderStyle.FixedDialog;
-                dialog.ControlBox = false;
-                dialog.BackColor = Color.FromArgb(17,20,25);
-                dialog.Text = "RiftDesk";
-                dialog.Controls.Add(new Label { Text = "Preparing RiftDesk and its models…", Left = 20,
-                    Top = 20, AutoSize = true, Font = new Font("Segoe UI", 12), ForeColor = Color.White });
-                dialog.Controls.Add(bar);
-                dialog.Show();
-                Application.DoEvents();
-            }
+        using (var reader = new StreamReader(Self.GetManifestResourceStream("Files"))) {
             long total = long.Parse(reader.ReadLine()), done = 0;
             var lastRefresh = Stopwatch.StartNew();
             string line;
@@ -183,53 +171,201 @@ internal static class Standalone
                     } finally { if (File.Exists(tmp)) File.Delete(tmp); }
                 }
                 done += size;
-                if (!quiet && lastRefresh.ElapsedMilliseconds >= 50) {
+                if (report != null && lastRefresh.ElapsedMilliseconds >= 50) {
                     lastRefresh.Restart();
-                    bar.Value = (int)(100L * done / total);
-                    Application.DoEvents();
+                    report((int)(100L * done / total), "Verifying models and tools");
                 }
             }
             if (done != total) throw new InvalidDataException("Incomplete app package.");
         }
     }
 
-    static DialogResult Setup() {
-        using (var dialog = new Form()) {
-            Color mint = Color.FromArgb(164,233,196), slate = Color.FromArgb(37,44,55);
-            dialog.Text = "RiftDesk Setup";
-            dialog.Font = new Font("Segoe UI", 10);
-            dialog.ClientSize = new Size(544, 288);
-            dialog.StartPosition = FormStartPosition.CenterScreen;
-            dialog.FormBorderStyle = FormBorderStyle.FixedDialog;
-            dialog.MaximizeBox = dialog.MinimizeBox = false;
-            dialog.BackColor = Color.FromArgb(17,20,25);
-            dialog.ForeColor = Color.FromArgb(240,245,251);
-            dialog.Controls.Add(new Label { Left = 26, Top = 20, Width = 490, Height = 43,
-                Font = new Font("Segoe UI", 21, FontStyle.Bold), Text = "RiftDesk" });
-            dialog.Controls.Add(new Label { Left = 28, Top = 70, Width = 490, Height = 52,
-                Text = "Install for your Windows account to open RiftDesk from Start, manage it in Installed apps and update it from Setup." });
-            dialog.Controls.Add(new Label { Left = 28, Top = 125, Width = 488, Height = 28,
-                Text = Path.GetDirectoryName(Installed), AutoEllipsis = true, ForeColor = mint });
-            dialog.Controls.Add(new Label { Left = 28, Top = 157, Width = 488, Height = 60,
-                ForeColor = Color.FromArgb(182,195,208),
-                Text = "Both options include all 36 Vulkan models and unpack about 1.1 GB to your app cache. Installation also saves a copy of this EXE." });
-            string[] labels = { File.Exists(Installed) ? "Replace installed app" : "Install RiftDesk", "Run portable", "Cancel" };
-            int[] xs = {28,226,394}, widths = {186,156,122};
-            DialogResult[] choices = {DialogResult.Yes,DialogResult.No,DialogResult.Cancel};
-            for (int i = 0; i < 3; i++) {
-                var button = new Button { Left = xs[i], Width = widths[i], Top = 221, Height = 42,
-                    BackColor = i == 0 ? mint : slate, ForeColor = i == 0 ? Color.FromArgb(21,45,36) : dialog.ForeColor,
-                    FlatStyle = FlatStyle.Flat, Text = labels[i], DialogResult = choices[i],
-                    UseVisualStyleBackColor = false };
-                button.FlatAppearance.BorderSize = 0;
-                dialog.Controls.Add(button);
-                if (i == 0) dialog.AcceptButton = button;
-                if (i == 2) dialog.CancelButton = button;
+    // Scale every logical coordinate and font together. System DPI awareness
+    // keeps launcher text crisp without altering the bundled Python process.
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    [DllImport("user32.dll")] static extern bool SetProcessDPIAware();
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    [DllImport("dwmapi.dll")] static extern int DwmSetWindowAttribute(
+        IntPtr hwnd, int attribute, ref int value, int size);
+
+    static readonly Color Background = Color.FromArgb(16,17,20);
+    static readonly Color ControlFill = Color.FromArgb(34,37,44);
+    static readonly Color Edge = Color.FromArgb(48,52,61);
+    static readonly Color Primary = Color.FromArgb(244,245,247);
+    static readonly Color Secondary = Color.FromArgb(162,168,181);
+    static readonly Color Accent = Color.FromArgb(185,243,106);
+    static readonly Color Ink = Color.FromArgb(17,25,11);
+
+    sealed class LauncherWindow : Form {
+        readonly float scale;
+        public int Px(int value) { return (int)Math.Round(value * scale); }
+        public LauncherWindow(string title, int width, int height) {
+            AutoScaleMode = AutoScaleMode.None;
+            FormBorderStyle = FormBorderStyle.FixedDialog;
+            MaximizeBox = MinimizeBox = false;
+            StartPosition = FormStartPosition.CenterScreen;
+            Text = title;
+            BackColor = Background;
+            ForeColor = Primary;
+            // ExtractAssociatedIcon cannot resolve a UNC path.
+            if (!Self.Location.StartsWith(@"\\")) Icon = Icon.ExtractAssociatedIcon(Self.Location);
+            using (var g = CreateGraphics()) scale = g.DpiX / 96f;
+            ClientSize = new Size(Px(width), Px(height));
+            // Dark caption on supporting Windows builds. Older versions ignore it.
+            int dark = 1;
+            DwmSetWindowAttribute(Handle, 20, ref dark, sizeof(int));
+        }
+        public Label Copy(string text, int x, int y, int width, int height, int size, Color color, bool emphasis) {
+            var label = new Label {
+                Text = text, UseMnemonic = false, AutoEllipsis = true, ForeColor = color,
+                Bounds = new Rectangle(Px(x),Px(y),Px(width),Px(height)),
+                TextAlign = ContentAlignment.MiddleLeft,
+                Font = new Font(emphasis ? "Segoe UI Semibold" : "Segoe UI", size*scale, GraphicsUnit.Pixel)
+            };
+            Controls.Add(label);
+            return label;
+        }
+        public void Heading(string heading, string detail) {
+            var mark = new PictureBox { Bounds = new Rectangle(Px(28),Px(26),Px(44),Px(44)) };
+            using (var source = Self.GetManifestResourceStream("Logo"))
+            using (var logo = source == null ? Icon.ToBitmap() : Image.FromStream(source)) {
+                mark.Image = new Bitmap(mark.Width, mark.Height);
+                using (var g = Graphics.FromImage(mark.Image)) {
+                    g.InterpolationMode = InterpolationMode.HighQualityBicubic;
+                    g.PixelOffsetMode = PixelOffsetMode.HighQuality;
+                    g.DrawImage(logo, 0, 0, mark.Width, mark.Height);
+                }
             }
-            return dialog.ShowDialog();
+            mark.Disposed += delegate { mark.Image.Dispose(); };
+            Controls.Add(mark);
+            Copy(heading, 84, 19, 367, 32, 23, Primary, true);
+            Copy(detail, 85, 50, 385, 24, 14, Secondary, false);
+        }
+        public void Rule(int y) {
+            Controls.Add(new Panel { Left = Px(28), Top = Px(y), Height = Px(1),
+                Width = ClientSize.Width-Px(56), BackColor = Edge });
+        }
+        public Button Choice(string label, DialogResult result, int x, int y, int width, Color bg, Color fg) {
+            var button = new ChoiceButton {
+                Text = label, DialogResult = result, ForeColor = fg, BackColor = bg,
+                FlatStyle = FlatStyle.Flat, Cursor = Cursors.Hand,
+                Font = new Font("Segoe UI Semibold", 14*scale, GraphicsUnit.Pixel),
+                Bounds = new Rectangle(Px(x),Px(y),Px(width),Px(40))
+            };
+            button.FlatAppearance.BorderSize = 0;
+            button.FlatAppearance.MouseOverBackColor = ControlPaint.Light(bg,0.12f);
+            button.FlatAppearance.MouseDownBackColor = ControlPaint.Dark(bg,0.1f);
+            Controls.Add(button);
+            return button;
         }
     }
 
+    // Keep the native button's keyboard, dialog, hover and accessibility behavior.
+    sealed class ChoiceButton : Button {
+        protected override void OnPaint(PaintEventArgs e) {
+            int d = Height / 3;
+            using (var path = new GraphicsPath()) {
+                path.AddArc(0,0,d,d,180,90);
+                path.AddArc(Width-d,0,d,d,270,90);
+                path.AddArc(Width-d,Height-d,d,d,0,90);
+                path.AddArc(0,Height-d,d,d,90,90);
+                path.CloseFigure();
+                e.Graphics.Clear(Parent.BackColor);
+                e.Graphics.SetClip(path, CombineMode.Intersect);
+                base.OnPaint(e);
+            }
+        }
+    }
+
+    static LauncherWindow SetupWindow(bool replacing) {
+        var dialog = new LauncherWindow("RiftDesk Setup", 606, 335);
+        dialog.Heading("RiftDesk", "Frame interpolation  ·  36 Vulkan models");
+        dialog.Rule(94);
+        dialog.Copy(replacing ? "Existing installation" : "Install for this account",
+            25, 111, 351, 27, 17, Primary, true);
+        dialog.Copy(replacing ? "Replace the current app for this account." :
+            "Adds RiftDesk to Start and Installed apps.", 26, 140, 355, 22, 14, Secondary, false);
+        dialog.Copy(Path.GetDirectoryName(Installed), 26, 163, 355, 22, 13, Secondary, false);
+        dialog.AcceptButton = dialog.Choice(replacing ? "Replace installed app" : "Install RiftDesk",
+            DialogResult.Yes, 396, 128, 182, Accent, Ink);
+        dialog.Rule(202);
+        dialog.Copy("Portable mode", 25, 217, 351, 27, 17, Primary, true);
+        dialog.Copy("Run this file without adding it to Start.", 26, 245, 355, 22, 14, Secondary, false);
+        dialog.Choice("Run portable", DialogResult.No, 396, 222, 182, ControlFill, Primary);
+        dialog.Rule(283);
+        long appMB = (new FileInfo(Self.Location).Length + 999999L) / 1000000L;
+        dialog.Copy("Both modes cache 1.1 GB. Installing adds a " + appMB + " MB copy.",
+            26, 294, 448, 28, 13, Secondary, false);
+        dialog.CancelButton = dialog.Choice("Cancel", DialogResult.Cancel, 498, 288, 90, Background, Secondary);
+        return dialog;
+    }
+
+    static DialogResult Setup() {
+        using (var dialog = SetupWindow(File.Exists(Installed))) return dialog.ShowDialog();
+    }
+
+    static void PrepareFiles(string root, string build, bool check, bool install, bool update,
+                             Action<int,string> report) {
+        NoLinks(root);
+        using (var guard = new Mutex(false, @"Local\RiftDesk-" + build)) {
+            try {
+                try { if (!guard.WaitOne(TimeSpan.FromMinutes(4))) throw new TimeoutException("Another copy is starting."); }
+                catch (AbandonedMutexException) { }
+                Restore(root, report);
+            } finally { try { guard.ReleaseMutex(); } catch (ApplicationException) { } }
+        }
+        if (!check && (install || update)) {
+            report(-1, install ? "Saving the app and Start shortcut" : "Updating the Start shortcut");
+            string version = File.ReadAllText(Path.Combine(root, "VERSION")).Trim();
+            if (install) Install(version);
+            else Register(version);
+        }
+    }
+
+    static void Prepare(string root, string build, bool check, bool install, bool update) {
+        if (check) {
+            PrepareFiles(root,build,true,false,false,null);
+            return;
+        }
+        using (var dialog = new LauncherWindow("RiftDesk", 484, 165)) {
+            dialog.ControlBox = false;
+            dialog.Heading(install ? "Installing RiftDesk" : "Opening RiftDesk", "Preparing local files");
+            var track = new Panel { Left = dialog.Px(28), Top = dialog.Px(96), Width = dialog.Px(428),
+                Height = dialog.Px(6), BackColor = Edge };
+            var bar = new Panel { BackColor = Accent, Height = track.Height, Width = 0 };
+            track.Controls.Add(bar);
+            dialog.Controls.Add(track);
+            var status = dialog.Copy("Checking files", 26, 113, 342, 24, 14, Secondary, false);
+            var percent = dialog.Copy("", 388, 113, 70, 24, 14, Primary, true);
+            percent.TextAlign = ContentAlignment.MiddleRight;
+            Action<int,string> report = delegate(int value, string action) {
+                dialog.BeginInvoke((MethodInvoker)delegate {
+                    bar.Width = value < 0 ? track.Width : track.Width*value/100;
+                    percent.Text = value < 0 ? "" : value + "%";
+                    status.Text = action;
+                });
+            };
+            // Keep the window responsive during hashing, extraction and the
+            // installer copy. The worker owns the mutex and the shell COM calls.
+            Exception failure = null;
+            bool done = false;
+            var worker = new Thread((ThreadStart)delegate {
+                try { PrepareFiles(root,build,false,install,update,report); }
+                catch (Exception ex) { failure = ex; }
+                finally {
+                    dialog.BeginInvoke((MethodInvoker)delegate { done = true; dialog.Close(); });
+                }
+            });
+            worker.SetApartmentState(ApartmentState.STA);
+            dialog.Shown += delegate { worker.Start(); };
+            dialog.FormClosing += delegate(object sender, FormClosingEventArgs e) {
+                if (!done && e.CloseReason == CloseReason.UserClosing) e.Cancel = true;
+            };
+            dialog.ShowDialog();
+            worker.Join();
+            if (failure != null) throw failure;
+        }
+    }
 
     [STAThread]
     static int Main(string[] args) {
@@ -240,6 +376,7 @@ internal static class Standalone
         bool check = verify || Array.IndexOf(args,"--smoke-test") >= 0 ||
                      Array.IndexOf(args,"--smoke-ui") >= 0 || Array.IndexOf(args,"--launcher-self-test") >= 0;
         try {
+            if (!check) SetProcessDPIAware();
             Application.EnableVisualStyles();
             string build;
             using (var table = Self.GetManifestResourceStream("Files")) build = Hash(table).Substring(0,16);
@@ -259,20 +396,8 @@ internal static class Standalone
                 if (choice == DialogResult.Cancel) return 0;
                 install = choice == DialogResult.Yes;
             }
-            NoLinks(root);
-            using (var guard = new Mutex(false, @"Local\RiftDesk-" + build)) {
-                try {
-                    try { if (!guard.WaitOne(TimeSpan.FromMinutes(4))) throw new TimeoutException("Another copy is starting."); }
-                    catch (AbandonedMutexException) { }
-                    Restore(root, check);
-                } finally { try { guard.ReleaseMutex(); } catch (ApplicationException) { } }
-            }
+            Prepare(root, build, check, install, postUpdate && installed);
             if (Array.IndexOf(args,"--launcher-self-test") >= 0) return 0;
-            if (!check && (install || (postUpdate && installed))) {
-                string version = File.ReadAllText(Path.Combine(root, "VERSION")).Trim();
-                if (install) Install(version);
-                else Register(version);
-            }
             string runtime = Path.Combine(root, "runtime");
             var start = new ProcessStartInfo(Path.Combine(runtime, "pythonw.exe"));
             start.CreateNoWindow = true;

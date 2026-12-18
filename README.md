@@ -2,7 +2,7 @@
 
 [**Download RiftDesk.exe for Windows x64**](https://github.com/bruhdreamyxr-alt/riftdesk/releases/latest/download/RiftDesk.exe) · [Releases](https://github.com/bruhdreamyxr-alt/riftdesk/releases) · [User guide](START-HERE.md)
 
-**One EXE is enough.** Double-click it and choose **Install RiftDesk** to install for your Windows account or **Run portable** to run portable. Open **Setup → Sample clip** to try a render. The first launch verifies and unpacks the included files into a per-user cache. Rendering works offline with a compatible Vulkan GPU and driver. No Python, FFmpeg, GitHub CLI or separate model installation is required.
+**One EXE is enough.** Double-click it and choose **Install RiftDesk** to install for your Windows account or **Run portable** to run portable. Drop a video into **Source** or select **Try sample** for a two-second motion study. The first launch verifies and unpacks the included files into a per-user cache. Rendering works offline with a compatible Vulkan GPU and driver. No Python, FFmpeg, GitHub CLI or separate model installation is required.
 
 - **36 Vulkan models** from the RIFE v4 family, including standard, Lite, Heavy and Large variants. RIFE 4.26 is selected by default.
 - **VapourSynth RIFE and DAIN** with their native tools, plugins and weights.
@@ -11,6 +11,12 @@
 - **Lossless RGB** video by default. Switch to Fast, Balanced or High for smaller MP4 files and wider playback support.
 
 NVIDIA cards also work with Vulkan. The EXE includes the Practical-RIFE 4.26 checkpoint. The separate **[CUDA runtime](CUDA-SETUP.md)** is optional and used by both optional NVIDIA backends.
+
+## Desktop preview
+
+The preview puts the source video, frame rate, output quality and queue in one workspace. Choose **Preview 3 s** for synchronized playback and frame stepping. A single video stays loaded after you start a render, so you can compare settings or queue another export. **Settings** includes GPU selection, audio and scene cuts. **Setup** lists installed tools and updates.
+
+The GitHub download above points to the latest stable release. The redesigned workspace is available in the local preview build.
 
 ## New in 0.8.0
 

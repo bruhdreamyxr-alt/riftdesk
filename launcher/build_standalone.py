@@ -14,7 +14,7 @@ from stage_release import inventory
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent
 APP = ("RiftDesk.pyw", "VERSION", "README.md", "START-HERE.md", "CUDA-SETUP.md",
-       "app.py", "desktop.py", "engine.py", "latest.py", "pipeline.py", "rife_dependency.py",
+       "app.py", "desktop.py", "studio.py", "launcher/RiftDesk.ico", "engine.py", "latest.py", "pipeline.py", "rife_dependency.py",
        "installed_updates.py", "nvidia_rife.py", "vulkan_profile.py", "vulkan_stream.py", "vs_stream.py",
        "updates.py", "updates.json", "Samples/RiftDesk Demo 12fps.mp4")
 GITHUB_MAX = 2**31
@@ -96,7 +96,9 @@ def build(payload, exe):
         draft = folder / "RiftDesk.exe"
         subprocess.run([str(compiler), "/nologo", "/target:winexe", "/platform:x64", "/optimize+",
                         "/utf8output", "/r:System.IO.Compression.dll", "/r:System.Windows.Forms.dll",
-                        "/r:System.Drawing.dll", f"/resource:{table},Files", f"/out:{draft}",
+                        "/r:System.Drawing.dll", f"/win32icon:{HERE / 'RiftDesk.ico'}",
+                        f"/resource:{HERE / 'RiftDesk.png'},Logo",
+                        f"/resource:{table},Files", f"/out:{draft}",
                         str(HERE / "Standalone.cs")], check=True)
         with ZipFile(draft, "a", compression=ZIP_DEFLATED, compresslevel=4) as archive:
             for name, path in sorted(files.items()):

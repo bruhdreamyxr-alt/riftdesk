@@ -256,8 +256,9 @@ class RatesTests(DisplayTests):
         self.ready(self.source, alt)
         self.factor(16)
         self.root.update()
-        for widget in (self.ui.pick, self.ui.go, self.ui.cancel_active_button):
+        for widget in (self.ui.pick, self.ui.go, self.ui.inline_model, self.ui.dest):
             self.inside(widget)
+        assert not self.ui.cancel_active_button.winfo_ismapped()
         for widget in (self.ui.rate_source, self.ui.rate_output, self.ui.rate_note):
             assert widget.winfo_ismapped(), str(widget)
             w, h = widget.winfo_width(), widget.winfo_height()

@@ -37,6 +37,8 @@ from qa_integrated import FAKE_CLI, synthetic, verify_output
 class DisplayTests:
     def __init__(self, base, model, executable, source):
         self.root = tk.Tk()
+        if "--offscreen" in sys.argv:
+            self.root.attributes("-alpha", 0.0)
         if "--scale" in sys.argv:
             self.root.tk.call("tk", "scaling", float(sys.argv[sys.argv.index("--scale")+1]))
         self.args = desktop.parse_args([
@@ -124,8 +126,7 @@ class DisplayTests:
                          f"No new job at stage {status}")
 
     def layout(self, legacy_only=False):
-        targets = ("pick", "go") if legacy_only else (
-            "pick", "go", "cancel_active_button", "cancel_queue_button", "cancel_button", "result_button")
+        targets = ("pick", "go") if legacy_only else ("pick", "go", "inline_model", "dest")
         previous = self.root.tk.call("tk", "scaling")
         for scale in (1.25, 1.75):  # minimal vs larger font layout pressure; not Windows DPI certification.
             self.root.tk.call("tk", "scaling", scale)
@@ -140,7 +141,11 @@ class DisplayTests:
                     control = getattr(self.ui, target)
                     self.inside(control)
                 if not legacy_only:
-                    assert self.ui.cancel_active_button.instate(["disabled"]), "Idle Cancel should not be actionable"
+                    for name in ("cancel_active_button","cancel_queue_button","cancel_button","result_button"):
+                        action = getattr(self.ui, name)
+                        assert action.instate(["disabled"]) and not action.winfo_ismapped(), name
+                    assert self.ui.queue_empty.winfo_ismapped()
+                    assert self.ui.viewport.winfo_height() >= 160
         self.root.tk.call("tk", "scaling", previous)
         print("Native geometry: key controls fully visible across window sizes and Tk scales")
 
@@ -177,7 +182,47 @@ class DisplayTests:
                         "Export did not finish", timeout=35)
         assert job.status == "done", self.ui.current_jobs()
         assert verify_output(job.output, self.source, 2, True) == (96, Fraction(48))
+        self.button("result_button", click=False)
+        self.inside(self.ui.pick)
+        assert self.ui.selected == [self.source], "The single source should stay available after export"
         print("Native Settings and backend list, 24 FPS source, multiplier preview and 48 FPS export passed")
+
+    def studio_controls(self):
+        """Exercise the visible source, rate selector and inspector as one workflow."""
+        ui = self.ui
+        self.root.geometry("850x580+0+0")
+        self.root.update()
+        ui.drop_videos([self.source.with_suffix(".txt")], 1)
+        assert not ui.selected and ui.go.instate(["disabled"])
+        ui.drop_videos([self.source], 1)
+        self.spin(lambda: ui.poster is not None, "No thumbnail after import")
+        assert 0 < ui.poster.width() <= 960 and 0 < ui.poster.height() <= 540
+        self.inside(ui.pick)
+        self.inside(ui.compare)
+        ui.rate_buttons[2].invoke()
+        self.root.update()
+        assert ui.factor.get() == "4×" and ui.rate_output.cget("text") == "96"
+        ui.rate_buttons[-1].invoke()
+        ui.target.set("500")
+        self.root.update()
+        assert ui.targetbox.winfo_ismapped() and ui.go.instate(["disabled"])
+        self.inside(ui.go)
+        ui.target.set("60")
+        self.root.update()
+        assert ui.go.instate(["!disabled"])
+        ui.inline_model.current(tuple(ui.models).index(ui.model.get()))
+        ui.inline_model.event_generate("<<ComboboxSelected>>")
+        ui.rate_details_button.invoke()
+        self.root.update()
+        assert len(ui.preview_tree.get_children()) == 1
+        ui.preview_window.destroy()
+        ui.clear.invoke()
+        self.spin(lambda: not ui.transport.winfo_ismapped() and ui.pick.winfo_ismapped(),
+                  "Source controls did not reset")
+        assert not ui.selected and ui.poster is None and ui.go.instate(["disabled"])
+        self.inside(ui.pick)
+        assert not ui.current_jobs()
+        print("Studio import, poster, compact controls, rate details and removal passed")
 
     def cancel_interpolating(self):
         # Check a real child is killed and partial frames aren't published, not just status labels.
@@ -186,7 +231,7 @@ class DisplayTests:
 
         def wrap(*args, **kwargs):
             process = spawn(*args, **kwargs)
-            if args and isinstance(args[0], (list, tuple)) and Path(args[0][0]) == self.exe:
+            if args and isinstance(args[0], (list, tuple)) and Path(args[0][0]) in (self.exe, self.app.native.exe):
                 processes.append(process)
             return process
 
@@ -226,7 +271,11 @@ class DisplayTests:
             raise InterruptedError()
 
         self.deselect()
-        with patch.object(backend, symbol, gate):
+        # Streaming runs encode() while the job is still interpolating. Exercise
+        # the separate encoding stage via the application's low-memory path.
+        resources = (patch.object(backend, "system_resources", return_value=(4, 1536))
+                     if phase == "encoding" else contextlib.nullcontext())
+        with resources, patch.object(backend, symbol, gate):
             try:
                 self.submit()
                 job = self.spin(lambda: self.active(status=phase) if entered.is_set() else None,
@@ -348,6 +397,8 @@ class DisplayTests:
     def close(self):
         with contextlib.suppress(tk.TclError):
             self.ui.stop_import.set()
+            self.ui.poster_cancel.set()
+            self.ui.preview_cancel.set()
             self.app.shutdown()
             if self.ui.importer:
                 self.ui.importer.join(timeout=3)
@@ -362,7 +413,7 @@ def main():
     installed = "--installed-vulkan" in sys.argv
     if not installed and not (sys.platform.startswith("linux") or sys.platform == "darwin"):
         raise SystemExit("Use --installed-vulkan on Windows; the fake CLI requires POSIX.")
-    cases = ("preview-export", "interpolate", "probe", "decode", "encode", "queued", "queue-all",
+    cases = ("studio", "preview-export", "interpolate", "probe", "decode", "encode", "queued", "queue-all",
              "import", "import-parallel")
     selected = sys.argv[sys.argv.index("--case")+1] if "--case" in sys.argv else None
     legacy = "--layout-only" in sys.argv
@@ -374,6 +425,7 @@ def main():
         for case in cases_to_run:
             subprocess.run([sys.executable, "-B", "-u", __file__, "--case", case,
                             *(["--layout-only"] if legacy else []),
+                            *(["--offscreen"] if "--offscreen" in sys.argv else []),
                             *(["--installed-vulkan"] if installed else [])], check=True, timeout=60)
         print("Native QA suite PASS (real Tk and FFmpeg; no throughput benchmark)")
         return
@@ -401,6 +453,8 @@ def main():
         try:
             if selected == "layout":
                 tester.layout(legacy_only=legacy)
+            elif selected == "studio":
+                tester.studio_controls()
             elif selected == "preview-export":
                 tester.preview_and_export()
             elif selected == "interpolate":

@@ -2,7 +2,7 @@
 
 1. Download [RiftDesk.exe](https://github.com/bruhdreamyxr-alt/riftdesk/releases/latest/download/RiftDesk.exe) for Windows x64. Double-click the EXE. Choose **Install RiftDesk** to install under %LOCALAPPDATA%/Programs/RiftDesk and add it to Start and Installed apps. Choose **Run portable** to run without installation, or pass `--portable` to skip the prompt. First launch verifies and prepares a local app cache under %LOCALAPPDATA%/RiftDesk/Builds. Allow 1.5 GB for the cache plus space for videos.
 2. The EXE includes Python, Tcl/Tk, FFmpeg, ffprobe, 36 RIFE v4 Vulkan models, VapourSynth with IMWRI and RIFE, DAIN, and the Practical-RIFE 4.26 checkpoint. Use Vulkan with a compatible AMD, Intel or NVIDIA GPU and driver. The optional NVIDIA PyTorch and TensorRT backends require the [optional CUDA runtime](CUDA-SETUP.md).
-3. Choose **Setup → Sample clip** or add a clip of your own. Start with **RIFE 4.26 Vulkan**, **2×**, **Auto GPU**, and **Lossless RGB**. Choose **Fast** for a smaller, more widely compatible file. The demo should export at **24 fps**.
+3. Choose **Try sample** or drop a video into **Source**. **Add videos** and **Ctrl+O** also open the file picker. Start with **RIFE 4.26 Vulkan**, **2×**, **Auto GPU**, and **Lossless RGB**. Choose **Fast** for a smaller, more widely compatible file. The demo should export at **24 fps**.
 
 ### CPU, GPU and memory
 
@@ -14,19 +14,21 @@ Start a source build with `py -B desktop.py`. These manual dependencies are for 
 
 ## Rendering options
 
-- **Rate** offers multipliers and an **FPS** option. With any RIFE NCNN / Vulkan model, select FPS and type a rate such as 59.94, 60, 120 or 144. Enter up to three decimal places. The target must exceed every input rate and stay within 16× and 480 FPS. The engine renders the nearest whole frame count for the original duration. Custom rates can change the duration by up to half an output frame. Other backends retain the multiplier choices.
+- **Frame rate** offers multipliers and an **FPS** option. With any RIFE NCNN / Vulkan model, select FPS and type a rate such as 59.94, 60, 120 or 144. Enter up to three decimal places. The target must exceed every input rate and stay within 16× and 480 FPS. The engine renders the nearest whole frame count for the original duration. Custom rates can change the duration by up to half an output frame. Other backends retain the multiplier choices.
 - **Preview 3 s** works with one selected clip while the queue is idle. Choose a start point, then **Render preview**. The full-resolution result and source play silently side by side, scaled to fit the window. Pause and use the arrow keys to inspect individual frames. Close the viewer to remove the temporary files. Previewing does not add a job to the export queue.
-- **Protect hard cuts** is on by default. RiftDesk detects abrupt changes during decoding and holds the previous image up to the next shot. Check flashes and rapid edits in Preview. Turn protection off in Settings if a transition is misclassified.
+- **Protect scene cuts** is on by default. RiftDesk detects abrupt changes during decoding and holds the previous image up to the next shot. Check flashes and rapid edits in Preview. Turn protection off in Settings if a transition is misclassified.
 - **Lossless RGB** is the default desktop preset. It uses libx264rgb at CRF 0 with the ultrafast preset. It retains the exact rendered 8-bit RGB pixels, including odd dimensions. Files can be much larger and some devices cannot play RGB H.264. Use Fast, Balanced or High for conventional 4:2:0 MP4. Input conversion, generated motion, and audio conversion remain separate from lossless video encoding.
 - RIFE NCNN / Vulkan uses exact image matches for stills. At 2×, 4×, 8× and 16× it also reuses repeated frame pairs when this can remove at least 5% of input frames. The renderer keeps every output slot. Inference runs at the original resolution. On systems with enough memory and CPU workers, FFmpeg starts encoding while the GPU is working. Publication waits for final validation. During overlapping work, the encoder timer measures the time left after interpolation.
 - **Play latest** opens the most recent completed export when no queue row is selected.
 
 ## Rendering
 
-**New render** holds your source, multiplier, and output FPS preview. **Render monitor** shows the active stage, progress, processing FPS, and cancellation. Use **Render queue** to find completed outputs or manage pending jobs. **Settings** holds the interpolation model, export preset, GPU, and audio options.
+Choose an **AI model**, **Frame rate** and **Export quality** in the right panel. The folder button lets you change where exports go. Choose **Start render** or press **Ctrl+Enter**. The live monitor appears above the queue while work is running. A single clip stays loaded so you can change its settings and export again. Choose **Change videos** to replace it or **Remove** to clear the selection.
+
+**Settings** also gives you GPU selection, audio and scene-cut controls at every window size. **Setup** lists local models, optional tools and app updates.
 
 - **Cancel active** (or **Esc**) stops the current render without selecting a queue row. Use the queue controls to cancel a selected item or cancel the whole queue.
-- Choose a clip, then switch **Rate** to preview the playback rate before rendering. Presets: **2×, 3×, 4×, 5×, 6×, 8×, 10×, 12×, 16×**. The preview rounds to three decimals; **Rate details** shows exact fractions. **Processing FPS** measures the interpolation stage, including original frames that pass through.
+- Choose a clip, then select a multiplier to see the output FPS. The arrow beside **FPS** opens the full list of multipliers, including **2×, 3×, 4×, 5×, 6×, 8×, 10×, 12×, 16×**. The preview rounds to three decimals; **Rate details** shows exact fractions. **Processing FPS** measures the interpolation stage, including original frames that pass through.
 - RIFE normally synthesizes frames on the GPU. FFmpeg uses CPU threads for video and image preparation. The thread budgets adapt to frame size and available RAM; this avoids excess buffering when memory is tight rather than trying to fill RAM. The desktop meter reports whole-system CPU and RAM usage, not GPU use or app-only memory.
 - **Fast** tries AMD AMF hardware encoding on Windows and falls back to software H.264 when needed. Above 120 FPS, Fast also uses software H.264. The other presets use software H.264. Lossless RGB needs FFmpeg with libx264rgb enabled. Export encoding is separate from AI interpolation.
 - Default exports: `%USERPROFILE%\Downloads\RiftDesk`. Pick another destination in the app. For a different temporary drive: `RiftDesk.exe --scratch "D:\RiftTemp" --output "D:\RiftExports"`.
