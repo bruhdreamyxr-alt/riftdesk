@@ -4,13 +4,19 @@
 
 **One EXE is enough.** Double-click it and choose **Install RiftDesk** to install for your Windows account or **Run portable** to run portable. Drop a video into **Source** or select **Try sample** for a two-second motion study. The first launch verifies and unpacks the included files into a per-user cache. Rendering works offline with a compatible Vulkan GPU and driver. No Python, FFmpeg, GitHub CLI or separate model installation is required.
 
-- **36 Vulkan models** from the RIFE v4 family, including standard, Lite, Heavy and Large variants. RIFE 4.26 is selected by default.
+- **Nine Vulkan models** from RIFE 4.22 through 4.26, including standard, Lite, Heavy and Large variants. RIFE 4.26 is selected by default.
 - **VapourSynth RIFE and DAIN** with their native tools, plugins and weights.
 - **Preview 3 s** to compare motion, protect cuts, and step through a result.
 - **Custom FPS** or up to 16× interpolation, capped at 480 FPS and 60,000 output frames.
-- **Lossless RGB** video by default. Switch to Fast, Balanced or High for smaller MP4 files and wider playback support.
+- **Match source** color and lossless encoding by default. Switch to Fast, Balanced or High for smaller MP4 files and wider playback support.
 
 NVIDIA cards also work with Vulkan. The EXE includes the Practical-RIFE 4.26 checkpoint. The separate **[CUDA runtime](CUDA-SETUP.md)** is optional and used by both optional NVIDIA backends.
+
+## New in 0.8.3
+
+- **Match source** keeps original frames in their source YUV format for supported SDR videos. It encodes generated frames with the same range, matrix and chroma sampling. RGB and unsupported formats use Lossless RGB. See [matching source colors](START-HERE.md#matching-source-colors).
+- **Smaller download.** The EXE includes 4.22, 4.22 Lite, 4.23, 4.24, 4.25, 4.25 Lite, 4.25 Heavy, 4.26 and 4.26 Large. The older Vulkan renderer and models have been removed.
+- Update through **Setup → Check for updates**. If your editor has an older export, render again with **Match source** and import the new file.
 
 ## New in 0.8.2
 

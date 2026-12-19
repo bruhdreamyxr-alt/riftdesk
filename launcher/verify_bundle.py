@@ -31,10 +31,11 @@ def check(folder):
         root.update_idletasks()
         gui.setup_window.destroy()
         gui.advanced_window.destroy()
-        for tool in (app.ffmpeg, app.ffprobe, app.rife, app.rife426, app.dain, app.vspipe):
+        for tool in (app.ffmpeg, app.ffprobe, app.rife426, app.dain, app.vspipe):
             assert tool and Path(tool).resolve().is_relative_to(ROOT) and Path(tool).is_file(), tool
         assert app.native.exe.is_file()
-        assert len(app.vulkan_choices) == 36
+        assert len(app.vulkan_choices) == 9 and "v46" not in app.vulkan_choices
+        assert gui.preset.get() == "Match source"
         assert app.vs_ready and app.dain_ready
         sample = ROOT / "Samples/RiftDesk Demo 12fps.mp4"
         source = folder / "short clip.mp4"
@@ -42,9 +43,9 @@ def check(folder):
                         "-vf", "scale=160:96", "-an", "-c:v", "libx264", str(source)], check=True,
                        creationflags=subprocess.CREATE_NO_WINDOW, timeout=20)
         with (folder / "checks.jsonl").open("x", encoding="utf-8") as log:
-            for key in ["v426", "v46", "rifevs", "dain", *app.variants]:
+            for key in ["v426", "rifevs", "dain", *app.variants]:
                 clip = sample if key == "v426" else source
-                job = app.register(clip.name, key, 2, "lossless rgb", None, True, 0)
+                job = app.register(clip.name, key, 2, "match source", None, True, 0)
                 job.input = clip
                 job.protect_cuts = False
                 app.perform(job)
@@ -58,6 +59,7 @@ def check(folder):
                 print(json.dumps(result), file=log, flush=True)
                 assert job.status == "done" and job.frames == (48 if key == "v426" else 6), result
                 assert Fraction(props["fps"]) == 24
+                assert props["pix_fmt"] == desktop.probe(app.ffprobe, clip)["pix_fmt"]
                 if key == "v426":
                     assert props["has_audio"]
         assert not any(app.scratch.iterdir())

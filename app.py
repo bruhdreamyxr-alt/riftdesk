@@ -36,7 +36,7 @@ MAX_ACTIVE, MAX_HISTORY = 6, 40
 ALLOWED_EXT = {".mp4", ".mov", ".m4v", ".mkv", ".webm", ".avi", ".mpg", ".mpeg",
                ".ts", ".m2ts", ".wmv", ".3gp", ".flv"}
 TERMINAL = {"done", "failed", "cancelled"}
-COLORS = {"fast", "balanced", "high"}
+COLORS = {"match source", "lossless rgb", "fast", "balanced", "high"}
 _FACTOR_TEXT = frozenset(map(str, FACTORS))
 ROUTE = re.compile(r"/api/jobs/([a-f0-9]{20})/(file|cancel)\Z")
 CONTROL = re.compile(r"[\x00-\x1f\x7f]+")
@@ -86,14 +86,15 @@ def clean_error(e) -> str:
 
 
 def extra_models(root):
-    """Discover NCNN v4 releases for the TNTwise runtime, with dedicated 4.6 and 4.26 slots."""
+    """Discover supported 4.22+ variants. The default 4.26 has its own slot."""
     folder = root / "models"
     if not folder.is_dir():
         return {}
     models = {}
     for path in folder.iterdir():
-        if (not re.fullmatch(r"rife-v4(?:\.[1-9][0-9]?)?(?:-(?:lite|large|heavy))?", path.name)
-                or path.name in {"rife-v4.6", "rife-v4.26"} or not path.is_dir() or path.is_symlink()):
+        match = re.fullmatch(r"rife-v4\.([1-9][0-9]?)(?:-(?:lite|large|heavy))?", path.name)
+        if (not match or int(match[1]) < 22 or path.name == "rife-v4.26"
+                or not path.is_dir() or path.is_symlink()):
             continue
         if all((path / f).is_file() and (path / f).stat().st_size for f in ("flownet.param", "flownet.bin")):
             models[path.name] = path
@@ -173,14 +174,17 @@ class App:
             near = Path(self.ffmpeg or "").with_name("ffprobe.exe" if os.name == "nt" else "ffprobe") if self.ffmpeg else None
             if near and near.is_file():
                 self.ffprobe = str(near)
-        self.rife = locate("rife-ncnn-vulkan", args.rife)
-        self.model = model_path(self.rife, args.model_dir)
+        # Only explicit source-checkout overrides enable the legacy backend.
+        self.rife = locate("rife-ncnn-vulkan", args.rife) if args.rife else None
+        self.model = model_path(self.rife, args.model_dir) if self.rife else None
         known_fork = ROOT / "bin" / "vulkan426" / ("rife-ncnn-vulkan.exe" if os.name == "nt" else "rife-ncnn-vulkan")
         self.rife426 = locate("rife-ncnn-vulkan", args.rife426 or known_fork)
         self.model426 = model_path(self.rife426, args.model_dir426, "rife-v4.26")
         self.vulkan426 = bool(self.rife426 and self.model426)
         self.variants = extra_models(ROOT) if self.rife426 else {}
-        self.vulkan_choices = {"v46": (self.rife, self.model), "v426": (self.rife426, self.model426)}
+        self.vulkan_choices = {"v426": (self.rife426, self.model426)}
+        if self.rife and self.model:
+            self.vulkan_choices["v46"] = (self.rife, self.model)
         self.vulkan_choices.update({key: (self.rife426, path) for key, path in self.variants.items()})
         self.practical = args.practical.resolve()
         self.cuda426 = bool(usable(self.practical))
@@ -225,13 +229,12 @@ class App:
     def config(self):
         vulkan = bool(self.rife and self.model)
         return {"token": self.token, "outDir": str(self.output),
-                "ffmpeg": bool(self.ffmpeg and self.ffprobe), "rife": vulkan, "latest": self.latest,
+                "ffmpeg": bool(self.ffmpeg and self.ffprobe), "rife": vulkan or self.vulkan426, "latest": self.latest,
                 "maxBytes": MAX_BYTES, "logicalCpuCount": self.logical_cpu_count,
                 "factors": list(FACTORS), "maxOutputFps": MAX_OUTPUT_FPS, "maxOutputFrames": MAX_OUTPUT_FRAMES, "defaultModel": ("v426" if self.vulkan426 else "v426cuda" if self.cuda426 else "v46" if vulkan else "rifevs" if self.vs_ready else "dain" if self.dain_ready else "v426"),
                 "models": [
-                    {"id": "v46", "label": "RIFE v4.6", "backend": "NCNN / Vulkan", "factors": list(FACTORS),
-                     "available": vulkan, "detail": ("Files found; GPU checked when a job starts."
-                      if vulkan else "Set up the official Vulkan executable and its RIFE v4.6 model.")},
+                    *([{"id": "v46", "label": "RIFE v4.6", "backend": "NCNN / Vulkan", "factors": list(FACTORS),
+                        "available": True, "detail": "External legacy renderer."}] if vulkan else []),
                     {"id": "v426", "label": "RIFE v4.26", "backend": "NCNN / Vulkan", "factors": list(FACTORS),
                      "available": self.vulkan426, "detail": ("Compatible Vulkan files found; GPU checked when a job starts."
                      if self.vulkan426 else "Use the TNTwise 20250112 Vulkan build with its matching RIFE v4.26 models.")},
@@ -392,7 +395,7 @@ class App:
             png_bytes = info.get("decoded_png_bytes", 0)
             scratch_estimate = round(png_bytes * (multiplier + 1)) if png_bytes else None
             warnings = list(job.warnings)
-            if job.quality == "lossless rgb":
+            if job.quality in {"lossless rgb", "match source"}:
                 warnings = [w for w in warnings if not w.startswith("Odd dimensions")]
             if multiplier > 4:
                 warnings.append(f"{float(multiplier):.2f}× increases synthesis time and scratch disk usage without slowing the exported clip.")
@@ -533,6 +536,8 @@ class App:
                        "Export complete · software H.264 fallback" if info.get("encoder_fallback") else "Export complete")
             if enc == "libx264rgb":
                 message = "Export complete · Lossless RGB"
+            elif job.quality == "match source":
+                message = "Export complete · Match source"
             if cuts:
                 message += f" · {len(cuts)} protected cut{'s' if len(cuts) != 1 else ''}"
             self.change(job, status="done", progress=100, message=message, eta=None, output=target, encoder=enc)
@@ -694,7 +699,7 @@ class Handler(BaseHTTPRequestHandler):
             filename = Path(get("name", "").replace("\\", "/")).name
             if Path(filename).suffix.lower() not in ALLOWED_EXT or CONTROL.search(filename):
                 raise ValueError("Choose a supported video file such as MP4, MOV, or MKV.")
-            model, quality, gpu, factor, audio = (get("model", "v46"), get("quality", "balanced"), get("gpu", "auto"),
+            model, quality, gpu, factor, audio = (get("model", "v426"), get("quality", "match source"), get("gpu", "auto"),
                                                 get("factor", "2"), get("audio", "1"))
             if (model not in app.vulkan_choices and model not in {"v426cuda", "v426trt", "rifevs", "dain"}) or quality not in COLORS or factor not in _FACTOR_TEXT or audio not in {"0", "1"}:
                 raise ValueError("Choose a valid model, multiplier, and encoding preset.")

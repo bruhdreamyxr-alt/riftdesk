@@ -105,6 +105,94 @@ class Pipeline(unittest.TestCase):
         compressed = self.export(quality="high")
         self.assertEqual((compressed["color_range"], compressed["color_space"]), (levels, matrix))
         self.assertEqual((compressed["color_primaries"], compressed["color_transfer"]), (primaries, transfer))
+        self.target = self.root / "matched.mp4"
+        matched = self.export(quality="match source")
+        for key in ("color_range", "color_space", "color_primaries", "color_transfer", "pix_fmt"):
+            self.assertEqual(matched[key], self.info[key], key)
+        self.assertEqual(self.samples(self.src), self.samples(self.target)[::2])
+        self.assertEqual(hashlib.sha256(original).digest(),
+                         hashlib.sha256(rgb(self.target, "select='not(mod(n,2))'")).digest())
+
+    @staticmethod
+    def samples(path):
+        lines = subprocess.check_output([FFMPEG, "-v", "error", "-i", path, "-an",
+            "-fps_mode", "passthrough", "-f", "framehash", "-"], timeout=20).splitlines()
+        return [line.split(b",")[-1] for line in lines if not line.startswith(b"#")]
+
+    def test_match_source_exact_ntsc_and_audio(self):
+        self.make()
+        self.prepare()
+        info = self.export(quality="match source")
+        self.assertEqual(info["fps"], "48000/1001")
+        self.assertEqual(self.samples(self.src), self.samples(self.target)[::2])
+        self.assertEqual(self.audio_hash(self.src), self.audio_hash(self.target))
+
+    def test_match_custom_rate_uses_only_coincident_source_frames(self):
+        self.make(rate="8", length="1", audio=None)
+        self.info.update(output_rate=Fraction(12), source_frames=8)
+        self.count = 12
+        p.decode(FFMPEG, self.src, self.decoded, self.info, "match source", quiet, active)
+        # Deliberately wrong placeholders must be replaced only on the shared
+        # grid. All other slots must still receive the renderer's image.
+        for i in range(self.count):
+            shutil.copyfile(self.decoded / "00000001.png", self.rendered / f"{i+1:08d}.png")
+        result = self.export(quality="match source")
+        output = self.samples(self.target)
+        self.assertEqual(result["fps"], "12/1")
+        self.assertEqual(self.samples(self.src)[::2], output[::3])
+        self.assertEqual(self.samples(self.src)[-1], output[-1])
+        self.assertEqual(output[1], output[4])
+        self.assertNotEqual(output[3], output[4])
+
+    def test_match_ten_bit_420(self):
+        self.make(rate="12", length="0.5", audio=None, video_extra=("-pix_fmt", "yuv420p10le"))
+        self.prepare()
+        result = self.export(quality="match source")
+        self.assertEqual(result["pix_fmt"], "yuv420p10le")
+        self.assertEqual(self.samples(self.src), self.samples(self.target)[::2])
+
+    def test_match_repeated_frames_and_protected_cuts(self):
+        self.make(rate="8", length="1", audio=None, video_extra=(
+            "-vf", "fps=4,fps=8", "-crf", "0"))
+        n = p.decode(FFMPEG, self.src, self.decoded, self.info, "match source", quiet, active)
+        self.assertEqual(self.info["repeats"], {2, 4, 6, 8})
+        self.info["cuts"] = {3, 5, 7}
+        self.count = 2 * n
+        for i in range(self.count):
+            shutil.copyfile(self.decoded / "00000001.png", self.rendered / f"{i+1:08d}.png")
+        result = self.export(quality="match source")
+        self.assertEqual(result["color_space"], self.info["color_space"])
+        self.assertEqual(self.samples(self.target), [x for x in self.samples(self.src) for _ in range(2)])
+
+    def test_match_rgb_and_unsupported_formats(self):
+        for fmt in ("gbrp", "rgb24", "yuv420p12le"):
+            self.assertIsNone(p._match_format({"pix_fmt": fmt}))
+        self.assertIsNone(p._match_format({"pix_fmt": "yuv420p", "width": 721, "height": 480}))
+        self.assertEqual(p._match_format({"pix_fmt": "yuv444p", "width": 721, "height": 481}), "yuv444p")
+
+    def test_match_static_colors_on_generated_frames(self):
+        # The bars are static, but the lower half moves. Pass a normalized
+        # frame through the generated slot to isolate conversion rounding.
+        swatches = ("f3f3f3", "d9cac8", "9c84ab", "2a237d")
+        bars = [f"drawbox=x={i*40}:y=0:w=40:h=40:color=0x{color}:t=fill"
+                for i, color in enumerate(swatches)]
+        filters = ["format=rgb24", *bars, "scale=in_range=pc:out_color_matrix=bt709:out_range=tv",
+                   "format=yuv420p", "setparams=range=tv:colorspace=bt709"]
+        self.make(rate="8", length="0.5", audio=None,
+                  video_extra=("-vf", ",".join(filters), "-qp", "0", "-colorspace", "bt709"))
+        n = p.decode(FFMPEG, self.src, self.decoded, self.info, "match source", quiet, active)
+        self.assertFalse(self.info["repeats"])
+        self.count = n * 2
+        for i in range(self.count):
+            shutil.copyfile(self.decoded / f"{i//2+1:08d}.png", self.rendered / f"{i+1:08d}.png")
+        self.export(quality="match source")
+        data = subprocess.check_output([FFMPEG, "-v", "error", "-i", self.target, "-pix_fmt", "rgb24",
+                                        "-f", "rawvideo", "-"], timeout=20)
+        for j in range(self.count):
+            for i in range(4):
+                pos = (20 * 160 + i * 40 + 20) * 3
+                sample = pos + j * 160 * 90 * 3
+                self.assertEqual(data[pos:pos+3], data[sample:sample+3])
 
     def test_limited_709_color_roundtrip(self):
         self.check_color("bt709", "tv", "bt709", "bt709")

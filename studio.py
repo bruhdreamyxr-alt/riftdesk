@@ -638,7 +638,7 @@ class Studio:
             textvariable=self.preset,
             width=2,
             font=FONT,
-            values=("Fast", "Balanced", "High", "Lossless RGB"),
+            values=("Match source", "Fast", "Balanced", "High", "Lossless RGB"),
             state="readonly",
         )
         quality.grid(row=8, column=0, sticky="ew", pady=(6, 0))

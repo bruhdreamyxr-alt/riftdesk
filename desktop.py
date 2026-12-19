@@ -206,7 +206,7 @@ class Desktop(Studio):
         self.models = {}
         self.last_rows = None
         self.notice = tk.StringVar()
-        self.preset = tk.StringVar(value="Lossless RGB")
+        self.preset = tk.StringVar(value="Match source")
         self.factor = tk.StringVar(value="2×")
         self.target = tk.StringVar(value="60")
         self.protect_cuts = tk.BooleanVar(value=True)
@@ -370,6 +370,7 @@ class Desktop(Studio):
         choice(line, self.gpu, ("Auto",) + tuple(str(i) for i in range(16)), 18)
         line, quality_hint = row(2, "Export quality", "")
         hints = {
+            "Match source": "Keep source levels and color format when supported.",
             "Fast": "Faster encoding with more compression.",
             "Balanced": "Balances encoding time and detail.",
             "High": "Less compression with slower encoding.",
@@ -529,7 +530,8 @@ class Desktop(Studio):
         self.rate_source.configure(text=source_text)
         self.rate_output.configure(text=output_text, fg=BAD if invalid and out else ACCENT)
         if not invalid and not self.preview_pending and not note.startswith(("May exceed","Uses normalized")):
-            note = {"Lossless RGB":"Lossless RGB preserves detail and creates larger files.",
+            note = {"Match source":"Matches source colors with lossless encoding.",
+                    "Lossless RGB":"Lossless RGB preserves detail and creates larger files.",
                     "Fast":"Faster encoding with more compression.",
                     "Balanced":"Balanced file size and detail.",
                     "High":"Higher detail with slower encoding."}.get(self.preset.get(),note)

@@ -1,14 +1,16 @@
 # RiftDesk Desktop · Windows
 
 1. Download [RiftDesk.exe](https://github.com/bruhdreamyxr-alt/riftdesk/releases/latest/download/RiftDesk.exe) for Windows x64. Double-click the EXE. Choose **Install RiftDesk** to install under %LOCALAPPDATA%/Programs/RiftDesk and add it to Start and Installed apps. Choose **Run portable** to run without installation, or pass `--portable` to skip the prompt. First launch verifies and prepares a local app cache under %LOCALAPPDATA%/RiftDesk/Builds. Allow 1.5 GB for the cache plus space for videos.
-2. The EXE includes Python, Tcl/Tk, FFmpeg, ffprobe, 36 RIFE v4 Vulkan models, VapourSynth with IMWRI and RIFE, DAIN, and the Practical-RIFE 4.26 checkpoint. Use Vulkan with a compatible AMD, Intel or NVIDIA GPU and driver. The optional NVIDIA PyTorch and TensorRT backends require the [optional CUDA runtime](CUDA-SETUP.md).
-3. Choose **Try sample** or drop a video into **Source**. **Add videos** and **Ctrl+O** also open the file picker. Start with **RIFE 4.26 Vulkan**, **2×**, **Auto GPU**, and **Lossless RGB**. Choose **Fast** for a smaller, more widely compatible file. The demo should export at **24 fps**.
+2. The EXE includes Python, Tcl/Tk, FFmpeg, ffprobe, nine RIFE Vulkan models from 4.22 through 4.26, VapourSynth with IMWRI and RIFE, DAIN, and the Practical-RIFE 4.26 checkpoint. Use Vulkan with a compatible AMD, Intel or NVIDIA GPU and driver. The optional NVIDIA PyTorch and TensorRT backends require the [optional CUDA runtime](CUDA-SETUP.md).
+3. Choose **Try sample** or drop a video into **Source**. **Add videos** and **Ctrl+O** also open the file picker. Start with **RIFE 4.26 Vulkan**, **2×**, **Auto GPU**, and **Match source**. Choose **Fast** for a smaller, more widely compatible file. The demo should export at **24 fps**.
 
 ### Matching source colors
 
-Use **Lossless RGB** for the closest match to the decoded SDR source. The app reads the source matrix and range when converting video to full-range RGB. It keeps supported primaries and transfer curves on export. For smaller MP4 presets, RiftDesk converts back to YUV and tags the output matrix and levels. Those presets use chroma subsampling and lossy compression.
+**Match source** is the default. It supports common 8-bit and 10-bit planar SDR YUV sources with 4:2:0, 4:2:2 or 4:4:4 chroma sampling. At matching timestamps, the encoder takes the original normalized video planes directly from the source. At 2×, these are the first, third, fifth and subsequent odd-numbered frames. Custom rates can have fewer exact matches. The additional source decode runs alongside encoding.
 
-Missing source tags can lead different players to interpret the same file differently. Compare the same instant in the same player, preferably on an original frame. With 2× interpolation the first, third and fifth output frames correspond to the first three normalized input frames. Generated frames estimate motion. The current workflow uses 8-bit SDR and does not preserve HDR.
+The interpolator still works in 8-bit RGB. RiftDesk converts generated frames back to the source format and range, preserves supported color metadata and uses lossless H.264 encoding. When the source matrix is missing, internal conversions assume BT.709 for HD and SMPTE 170M for SD. The output keeps the matrix unspecified so the same editor can interpret both files alike. RGB and unsupported formats fall back to Lossless RGB. HDR is unsupported.
+
+Lossless files can be large, and some players cannot decode all H.264 profiles. Fast, Balanced and High use lossy 4:2:0 encoding. Compare the same original frame in the same viewer. Edited color overrides, incorrectly tagged sources and player settings can still affect the appearance. Re-export older files from their originals to apply these changes.
 
 ### CPU, GPU and memory
 
@@ -18,6 +20,8 @@ For loops, RiftDesk can keep interpolated RGB frames in memory and replay them w
 
 ## Running a source checkout
 
+For **Match source**, use FFmpeg with the zscale filter and libx264. The standalone EXE already includes both.
+
 Start a source build with `py -B desktop.py`. These manual dependencies are for developers and legacy folder releases only. A source checkout needs 64-bit Windows, a Vulkan-capable GPU with working drivers, [Python 3.10 or newer with Tcl/Tk](https://www.python.org/downloads/windows/), and [FFmpeg plus ffprobe](https://ffmpeg.org/download.html#build-windows). It uses the FFmpeg tools on your PATH or beside each other in `bin`. No Python packages are needed for Vulkan. The RIFE 4.26 Vulkan EXE and matching model live together in `bin\vulkan426`. Radeon users do **not** need CUDA or legacy 4.6.
 
 ## Rendering options
@@ -25,7 +29,7 @@ Start a source build with `py -B desktop.py`. These manual dependencies are for 
 - **Frame rate** offers multipliers and an **FPS** option. With any RIFE NCNN / Vulkan model, select FPS and type a rate such as 59.94, 60, 120 or 144. Enter up to three decimal places. The target must exceed every input rate and stay within 16× and 480 FPS. The engine renders the nearest whole frame count for the original duration. Custom rates can change the duration by up to half an output frame. Other backends retain the multiplier choices.
 - **Preview 3 s** works with one selected clip while the queue is idle. Choose a start point, then **Render preview**. The full-resolution result and source play silently side by side, scaled to fit the window. Pause and use the arrow keys to inspect individual frames. Close the viewer to remove the temporary files. Previewing does not add a job to the export queue.
 - **Protect scene cuts** is on by default. RiftDesk detects abrupt changes during decoding and holds the previous image up to the next shot. Check flashes and rapid edits in Preview. Turn protection off in Settings if a transition is misclassified.
-- **Lossless RGB** is the default desktop preset. It uses libx264rgb at CRF 0 with the ultrafast preset. It retains the exact rendered 8-bit RGB pixels, including odd dimensions. Files can be much larger and some devices cannot play RGB H.264. Use Fast, Balanced or High for conventional 4:2:0 MP4. Input conversion, generated motion, and audio conversion remain separate from lossless video encoding.
+- **Lossless RGB** uses libx264rgb at CRF 0 with the ultrafast preset. It retains the exact rendered 8-bit RGB pixels, including odd dimensions. Files can be much larger and some devices cannot play RGB H.264. Use Fast, Balanced or High for conventional 4:2:0 MP4. Input conversion, generated motion, and audio conversion remain separate from lossless video encoding.
 - RIFE NCNN / Vulkan uses exact image matches for stills. At 2×, 4×, 8× and 16× it also reuses repeated frame pairs when this can remove at least 5% of input frames. The renderer keeps every output slot. Inference runs at the original resolution. On systems with enough memory and CPU workers, FFmpeg starts encoding while the GPU is working. Publication waits for final validation. During overlapping work, the encoder timer measures the time left after interpolation.
 - **Play latest** opens the most recent completed export when no queue row is selected.
 
@@ -64,7 +68,6 @@ From [the same pinned GitHub release](https://github.com/TNTwise/rife-ncnn-vulka
 
 ## Other engines for source builds
 
-- For older **RIFE 4.6**, use [nihui's Windows release](https://github.com/nihui/rife-ncnn-vulkan/releases/tag/20221029). Its EXE and DLLs go in `bin`; its complete model directory goes in `models\rife-v4.6`. Do not mix versions.
 - On a supported **NVIDIA** GPU, [CUDA-SETUP.md](CUDA-SETUP.md) covers the optional Practical-RIFE setup. RiftDesk.exe prefers a local `.venv` if you deliberately created one.
 
 RIFE 4.26 Vulkan upstream: [TNTwise's release](https://github.com/TNTwise/rife-ncnn-vulkan/releases/tag/20250112). Model family: [Practical-RIFE](https://github.com/hzwer/Practical-RIFE).

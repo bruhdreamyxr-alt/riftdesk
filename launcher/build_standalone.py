@@ -37,18 +37,21 @@ def collect(payload, scratch):
     expected = inventory()
     if set(files).difference(APP, {"verify_bundle.py"}) != set(expected):
         raise ValueError("Staging must match the approved dependency inventory.")
-    required = ("bin/vulkan426/rift-vulkan.exe", "bin/ffmpeg.exe", "bin/ffprobe.exe", "bin/rife-ncnn-vulkan.exe",
+    required = ("bin/vulkan426/rift-vulkan.exe", "bin/ffmpeg.exe", "bin/ffprobe.exe",
                 "bin/vulkan426/rife-ncnn-vulkan.exe", "bin/dain/dain-ncnn-vulkan.exe",
                 "bin/vapoursynth/vspipe.exe", "bin/vapoursynth/imwri.dll",
                 "bin/vapoursynth/librife_windows_x86-64.dll", "Practical-RIFE/train_log/flownet.pkl")
     missing = sorted(set(required).difference(files))
     if missing:
         raise ValueError(f"Missing release dependencies: {missing}")
-    if len([name for name in files if name.startswith("models/rife-v4") and name.endswith("/flownet.bin")]) != 35:
-        raise ValueError("Expected 35 additional models alongside the default 4.26 model.")
+    variants = ("22", "22-lite", "23", "24", "25", "25-lite", "25-heavy", "26-large")
+    models = {f"models/rife-v4.{variant}/flownet.{ext}" for variant in variants for ext in ("bin", "param")}
+    if {name for name in files if name.startswith("models/")} != models or not all(
+            f"bin/vulkan426/rife-v4.26/flownet.{ext}" in files for ext in ("bin", "param")):
+        raise ValueError("Expected RIFE 4.22 through 4.26 with eight additional variants.")
     version = files["VERSION"].read_text().strip()
     config = scratch / "standalone.json"
-    config.write_text(json.dumps(dict(version=version, vulkan_models=36)), encoding="ascii")
+    config.write_text(json.dumps(dict(version=version, vulkan_models=1 + len(variants))), encoding="ascii")
     files["standalone.json"] = config
     python = Path(sys.base_prefix)
     for name in ("python.exe", "pythonw.exe", "python3.dll", "python314.dll", "vcruntime140.dll",

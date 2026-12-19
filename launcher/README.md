@@ -4,12 +4,12 @@ The release asset is **RiftDesk.exe**. The Python and Tcl/Tk runtime, tools, mod
 
 ## Rebuild
 
-Use Windows x64, CPython 3.14 with Tcl/Tk, and the .NET Framework 4.x C# compiler. No NuGet, PyInstaller, or system-wide installation is part of the distributed app. For a rebuilt version, start with the verified dependency folders from a previous standalone build. **Setup → App folder** opens the local build containing them. Copy the four folders into an empty staging directory.
+Use Windows x64, CPython 3.14 with Tcl/Tk, and the .NET Framework 4.x C# compiler. No NuGet, PyInstaller, or system-wide installation is part of the distributed app. For a rebuilt version, start with the verified dependency folders from a previous standalone build. **Setup → App folder** opens the local build containing them. Use the extraction script below to stage only the currently supported dependencies.
 
 | Staged folder | Contents |
 |---|---|
 | `bin` | Static FFmpeg and ffprobe, native NCNN engines with matching DLLs, portable VapourSynth, models and plugins |
-| `models` | RIFE 4.6 and the 34 additional v4 variants |
+| `models` | Eight RIFE 4.22–4.26 variants alongside the default 4.26 model in bin/vulkan426 |
 | `Practical-RIFE` | Practical-RIFE source and SHA-256 checked 4.26 checkpoint |
 | `licenses` | Dependency licenses, build information and model source manifests |
 

@@ -24,7 +24,10 @@ class PortableTests(unittest.TestCase):
         self.assertIn("bin/ffprobe.exe", files)
         self.assertEqual(files["Practical-RIFE/train_log/flownet.pkl"][0], latest._SHA256)
         models = [p for p in files if p.startswith("models/rife-v4") and p.endswith("flownet.bin")]
-        self.assertEqual(len(models), 35)
+        self.assertNotIn("bin/rife-ncnn-vulkan.exe", files)
+        self.assertEqual({p.split("/")[1] for p in models}, {
+            "rife-v4.22", "rife-v4.22-lite", "rife-v4.23", "rife-v4.24",
+            "rife-v4.25", "rife-v4.25-lite", "rife-v4.25-heavy", "rife-v4.26-large"})
         for model in models:
             self.assertIn(model[:-3] + "param", files)
 
@@ -32,14 +35,14 @@ class PortableTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             for name in ("rife-v4", "rife-v4.6", "rife-v4.26", "rife-v4.26-large", "rife-v4.1",
-                         "rife-v4.25-lite", "rife-v4.21", "rife-v4.17", "rife-v3.9", "other"):
+                         "rife-v4.25-lite", "rife-v4.22", "rife-v4.21", "rife-v4.24", "rife-v3.9", "other"):
                 folder = root / "models" / name
                 folder.mkdir(parents=True)
                 (folder / "flownet.param").write_bytes(b"test")
-                if name != "rife-v4.17":
+                if name != "rife-v4.24":
                     (folder / "flownet.bin").write_bytes(b"test")
             self.assertEqual(list(app.extra_models(root)), ["rife-v4.26-large", "rife-v4.25-lite",
-                                                           "rife-v4.21", "rife-v4.1", "rife-v4"])
+                                                           "rife-v4.22"])
             self.assertEqual(app.model_label("rife-v4.26-large"), "RIFE v4.26 Large")
 
     def test_untrusted_or_cancelled_runtime_does_not_install(self):
