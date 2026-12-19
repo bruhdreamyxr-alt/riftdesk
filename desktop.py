@@ -20,7 +20,7 @@ import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 
 from app import ALLOWED_EXT, CONTROL, MAX_ACTIVE, MAX_BYTES, ROOT, TERMINAL, App, clean_error
-from pipeline import probe, output_frames, source_rgb
+from pipeline import _match_format, probe, output_frames, source_rgb
 
 from studio import (Studio, BG, PANEL, BORDER, TEXT, MUTED, ACCENT, LIVE,
                     GOOD, WARN, BAD)
@@ -38,6 +38,7 @@ class ClipRate:
     vfr: bool = False
     hdr: bool = False
     duration: float = 0.0
+    matches_source: bool = False
 
 
 def allowed_factors(tool_state, model):
@@ -228,6 +229,9 @@ class Desktop(Studio):
         root.bind("<Escape>", self.escape_cancel)
         self.poster_cancel = threading.Event()
         self.poster_info = self.poster_request = None
+        self.poster_pending = False
+        self.tick_id = None
+        self.last_tick = 0.0
         if os.name == "nt":
             with suppress(tk.TclError):
                 root.iconbitmap(default=str(ROOT / "launcher" / "RiftDesk.ico"))
@@ -253,6 +257,7 @@ class Desktop(Studio):
 
     def clear_poster(self):
         self.poster_cancel.set()
+        self.poster_pending = False
         self.poster_request = None
         self.poster = self.poster_view = self.poster_info = None
         self.metadata.configure(text="")
@@ -275,15 +280,19 @@ class Desktop(Studio):
         key = self.preview_generation, width, height
         if key == self.poster_request:
             return
+        resizing = self.poster_request is not None
         self.poster_cancel.set()
         self.poster_request = key
+        self.poster_pending = True
         self.poster_cancel = cancel = threading.Event()
         ffmpeg = self.app.ffmpeg
 
         def decode():
             from pipeline import _VIDEO_INPUT, _PIXELS, _run
-            if cancel.wait(.18):
+            # The first frame should start immediately. Only debounce resizes.
+            if resizing and cancel.wait(.18):
                 return
+            image = None
             try:
                 with tempfile.TemporaryDirectory(prefix="rift-poster-") as folder:
                     args = ["-filter_threads", "1", *_VIDEO_INPUT, "-max_pixels", str(_PIXELS),
@@ -295,11 +304,15 @@ class Desktop(Studio):
                     _run(ffmpeg, args, 1, lambda _:None, lambda:cancel.is_set() or time.monotonic()-start>10,
                          folder, "reading the first frame")
                     data = (Path(folder)/"frame.rgb").read_bytes()
-                    if len(data)==width*height*3 and not cancel.is_set():
-                        self.events.put(("poster", (key, f"P6\n{width} {height}\n255\n".encode()+data)))
+                    if len(data) == width * height * 3:
+                        image = f"P6\n{width} {height}\n255\n".encode() + data
             except (ValueError, OSError, RuntimeError, KeyError, InterruptedError):
                 pass  # A missing poster must never prevent an otherwise valid export.
+            finally:
+                if not cancel.is_set():
+                    self.events.put(("poster", (cancel, image)))
         threading.Thread(target=decode, daemon=False, name="RiftDesk thumbnail").start()
+        self.schedule_tick(35)
 
 
     def _settings_dialog(self, title, subtitle, height):
@@ -467,7 +480,8 @@ class Desktop(Studio):
                         poster_info = (path,info)
                     results[path] = ClipRate(
                         Fraction(str(info["fps"])), int(info.get("estimated_frames", 0)),
-                        bool(info.get("vfr")), bool(info.get("hdr")), float(info.get("duration", 0)))
+                        bool(info.get("vfr")), bool(info.get("hdr")), float(info.get("duration", 0)),
+                        matches_source=bool(_match_format(info)))
                 except InterruptedError:
                     return
                 except (OSError, RuntimeError, KeyError, ValueError, OverflowError, ZeroDivisionError) as exc:
@@ -476,18 +490,22 @@ class Desktop(Studio):
             if not cancelled.is_set():
                 self.events.put(("preview", (generation, results, poster_info)))
         threading.Thread(target=read_rates, daemon=True, name="RiftDesk FPS preview").start()
+        self.schedule_tick(35)
 
     def rate_summary(self):
         factor = self.current_factor()
         records = [(p, self.preview_results.get(p)) for p in self.selected]
-        sources = [r.source for _, r in records if isinstance(r, ClipRate)]
+        clips = [r for _, r in records if isinstance(r, ClipRate)]
+        sources = [r.source for r in clips]
+        model = self.models.get(self.model.get(), {})
+        preset = self.preset.get()
         custom = self.custom_fps()
         outputs = ([custom] * len(sources) if custom else
                    [v * factor for v in sources] if factor > 0 else [])
         cap = self.tool_state.get("maxOutputFps", 480)
         max_frames = self.tool_state.get("maxOutputFrames", 60000)
         error = next((f"{p.name[:38]}: {r}" for p, r in records if isinstance(r, str)), "")
-        if custom is not None and self.models.get(self.model.get(), {}).get("id") not in self.app.vulkan_choices:
+        if custom is not None and model.get("id") not in self.app.vulkan_choices:
             error = "Choose a multiplier for this model. Custom FPS uses RIFE NCNN / Vulkan."
         elif custom is not None and not 1 <= custom <= cap:
             error = f"Enter a target between 1 and {cap} FPS, with up to three decimal places."
@@ -501,24 +519,38 @@ class Desktop(Studio):
             allowed = [n for n in self.factors() if all(src * n <= cap for src in sources)]
             tip = f"Use {max(allowed)}× or lower." if allowed else "Use a lower-FPS source."
             error = f"{display_range(outputs)} FPS exceeds the {cap} FPS limit. {tip}"
-        elif any(r.hdr for _, r in records if isinstance(r, ClipRate)):
+        elif any(r.hdr for r in clips):
             error = "HDR needs to be tone-mapped to SDR before rendering."
         if self.preview_pending:
-            note = "Inspecting video headers…"
+            note = "Reading video…"
         elif error:
             note = error
-        elif sources:
-            note = ("Uses normalized source FPS (variable-rate clip)." if any(
-                r.vfr for _, r in records if isinstance(r, ClipRate)) else
-                f"{len(sources)} clips · MP4 · {self.preset.get()}" if len(sources) > 1 else
-                f"MP4 · {self.preset.get()} preset")
-            if self.preset.get() == "Lossless RGB":
-                note += " · Large files, requires RGB H.264 playback"
-            if any(r.frames and output_frames(r.frames, r.source, custom or r.source * factor) > max_frames
-                   for _, r in records if isinstance(r, ClipRate)):
-                note = f"May exceed {max_frames:,} frames. Split long clips or reduce the multiplier."
+        elif not model.get("available"):
+            note = "This model needs setup. Open Setup to check its requirements."
+        elif not clips:
+            note = ("Add a video to render at 2× with Match source." if factor == 2 and preset == "Match source"
+                    else "Add a video to see the output frame rate.")
+        elif any(r.frames and output_frames(r.frames, r.source, custom or r.source * factor) > max_frames
+                 for r in clips):
+            note = f"May exceed {max_frames:,} frames. Split long clips or reduce the multiplier."
         else:
-            note = "Add a clip, then choose a multiplier or select FPS to enter a target rate."
+            if preset == "Match source":
+                fallback = sum(not r.matches_source for r in clips)
+                if not fallback:
+                    note = "Keeps source color levels and format."
+                elif len(clips) == 1:
+                    note = "This format will use Lossless RGB."
+                else:
+                    note = f"{fallback} of {len(clips)} will use Lossless RGB."
+            elif preset == "Fast" and model.get("id") == "v426cuda":
+                note = "CUDA Fast may reduce precision."
+            else:
+                note = {"Lossless RGB": "Preserves RGB detail in larger files.",
+                        "Fast": "Faster encoding with more compression.",
+                        "Balanced": "Balanced file size and detail.",
+                        "High": "Higher detail with slower encoding."}.get(preset, "")
+            if any(r.vfr for r in clips):
+                note += " Variable FPS normalized."
         return sources, outputs, note, bool(error)
 
     def update_rates(self):
@@ -529,16 +561,6 @@ class Desktop(Studio):
             label.configure(font=("Segoe UI Semibold",size))
         self.rate_source.configure(text=source_text)
         self.rate_output.configure(text=output_text, fg=BAD if invalid and out else ACCENT)
-        if not invalid and not self.preview_pending and not note.startswith(("May exceed","Uses normalized")):
-            note = {"Match source":"Matches source colors with lossless encoding.",
-                    "Lossless RGB":"Lossless RGB preserves detail and creates larger files.",
-                    "Fast":"Faster encoding with more compression.",
-                    "Balanced":"Balanced file size and detail.",
-                    "High":"Higher detail with slower encoding."}.get(self.preset.get(),note)
-        if not invalid and self.preset.get()=="Fast" and self.models.get(self.model.get(),{}).get("id")=="v426cuda":
-            note = "CUDA Fast may reduce precision."
-        if not invalid and not self.models.get(self.model.get(),{}).get("available"):
-            note = "This model needs setup. Open Setup to check its requirements."
         self.rate_note.configure(text=note[:150], fg=BAD if invalid else MUTED)
         self.rate_details_button.configure(state="normal" if self.preview_results else "disabled")
         self.fill_rate_details()
@@ -600,7 +622,7 @@ class Desktop(Studio):
             return
         factor = self.current_factor()
         custom = self.custom_fps()
-        key = (factor, custom, tuple(self.selected), tuple(self.preview_results.items()))
+        key = (factor, custom, self.preset.get(), tuple(self.selected), tuple(self.preview_results.items()))
         if getattr(self, "detail_preview_key", None) == key:
             return
         self.detail_preview_key = key
@@ -648,10 +670,13 @@ class Desktop(Studio):
                                                      16 * result.source):
                 caption += "   ·   Choose a supported output rate."
                 tone = BAD
-            elif result.vfr:
-                caption += "   ·   Variable frame rate normalized"
             else:
                 tone = ACCENT
+                if result.vfr:
+                    caption += "   ·   Variable frame rate normalized"
+                if self.preset.get() == "Match source" and not result.matches_source:
+                    caption += "   ·   Lossless RGB"
+                    tone = WARN
         else:
             caption = result or "Reading clip information…"
             tone = BAD if result else MUTED
@@ -1106,7 +1131,20 @@ class Desktop(Studio):
             remaining = sum(j["status"] not in TERMINAL for j in jobs)
             self.notice.set(f"Queue · {remaining} remaining" if remaining else "")
 
+    def schedule_tick(self, delay):
+        if self.tick_id is not None:
+            self.root.after_cancel(self.tick_id)
+        self.tick_id = self.root.after(delay, self.tick)
+
     def tick(self):
+        self.tick_id = None
+        # While waiting for headers or a thumbnail, poll for events without
+        # redrawing all the controls or sampling resource usage at that rate.
+        now = time.monotonic()
+        if self.events.empty() and now - self.last_tick < .28:
+            self.schedule_tick(35)
+            return
+        self.last_tick = now
         while True:
             try:
                 kind, data = self.events.get_nowait()
@@ -1125,9 +1163,12 @@ class Desktop(Studio):
                         self.metadata.configure(text=f'{info["width"]} × {info["height"]}    ·    {clock(info["duration"])}')
                     self.schedule_redraw()
             elif kind == "poster":
-                key, image = data
-                if key == self.poster_request and self.selected and not self.closing:
-                    self.poster = tk.PhotoImage(data=image, format="PPM", master=self.root)
+                request, image = data
+                if request is self.poster_cancel and not request.is_set() and self.selected and not self.closing:
+                    self.poster_pending = False
+                    if image is not None:
+                        with suppress(tk.TclError):
+                            self.poster = tk.PhotoImage(data=image, format="PPM", master=self.root)
                     self.schedule_redraw()
             elif kind == "imported":
                 queued, remaining = data
@@ -1229,7 +1270,7 @@ class Desktop(Studio):
                     self.setup_contents()
         self.control_state()
         self.refresh()
-        self.root.after(300, self.tick)
+        self.schedule_tick(35 if not self.closing and (self.preview_pending or self.poster_pending) else 300)
 
     def setup(self):
         window = getattr(self, "setup_window", None)
@@ -1873,6 +1914,7 @@ class Comparison:
         self.window.destroy()
         self.owner.comparison = None
         self.owner.control_state()
+        self.owner.schedule_redraw()
 
 
 

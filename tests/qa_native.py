@@ -224,6 +224,61 @@ class DisplayTests:
         assert not ui.current_jobs()
         print("Studio import, poster, compact controls, rate details and removal passed")
 
+    def preview_feedback(self):
+        """Thumbnail failures must not block a render or leak into the next selection."""
+        ui = self.ui
+        ui.preset.set("Match source")
+        ui.control_state()
+        assert "2×" in ui.rate_note.cget("text")
+        ui.factor.set("4×")
+        assert "2×" not in ui.rate_note.cget("text")
+        ui.factor.set("2×")
+
+        def stage_text():
+            return [ui.viewport.itemcget(item, "text") for item in ui.viewport.find_all()
+                    if ui.viewport.type(item) == "text"]
+
+        gate = threading.Event()
+        entered = threading.Event()
+
+        def fail_poster(*args):
+            entered.set()
+            gate.wait(10)
+            raise ValueError("Simulated thumbnail failure")
+
+        with patch("pipeline._run", side_effect=fail_poster):
+            ui.set_input_files([self.source])
+            try:
+                self.spin(lambda: entered.is_set() and "Loading preview…" in stage_text(),
+                          "Thumbnail failure shown before decoding finished")
+                assert ui.go.instate(["!disabled"])
+                assert "color levels" in ui.rate_note.cget("text")
+                stale = ui.poster_cancel
+            finally:
+                gate.set()
+            self.spin(lambda: "No preview available" in stage_text(), "Failure left thumbnail loading")
+            assert ui.go.instate(["!disabled"])
+
+        rgb = self.source.with_name("rgb.mp4")
+        subprocess.run(["ffmpeg", "-v", "error", "-nostdin", "-n", "-i", str(self.source),
+                        "-frames:v", "4", "-an", "-c:v", "libx264rgb", str(rgb)], check=True, timeout=15)
+        ui.set_input_files([rgb])
+        self.spin(lambda: ui.poster is not None, "RGB thumbnail was unavailable")
+        assert "Lossless RGB" in ui.rate_note.cget("text")
+        assert ui.go.instate(["!disabled"])
+        current = ui.poster
+        ui.events.put(("poster", (stale, b"P6\n1 1\n255\n\0\0\0")))
+        self.spin(ui.events.empty, "Stale poster event was not processed")
+        assert ui.poster is current
+        ui.set_input_files([self.source, rgb])
+        self.spin(lambda: not ui.preview_pending, "Batch preview stalled")
+        assert "1 of 2" in ui.rate_note.cget("text") and "Lossless RGB" in ui.rate_note.cget("text")
+        ui.factor.set("FPS")
+        ui.target.set("500")
+        assert "480" in ui.rate_note.cget("text") and ui.go.instate(["disabled"])
+        assert not ui.current_jobs()
+        print("Native preview loading, failure recovery, stale events and color fallback passed")
+
     def cancel_interpolating(self):
         # Check a real child is killed and partial frames aren't published, not just status labels.
         processes = []
@@ -413,7 +468,7 @@ def main():
     installed = "--installed-vulkan" in sys.argv
     if not installed and not (sys.platform.startswith("linux") or sys.platform == "darwin"):
         raise SystemExit("Use --installed-vulkan on Windows; the fake CLI requires POSIX.")
-    cases = ("studio", "preview-export", "interpolate", "probe", "decode", "encode", "queued", "queue-all",
+    cases = ("studio", "feedback", "preview-export", "interpolate", "probe", "decode", "encode", "queued", "queue-all",
              "import", "import-parallel")
     selected = sys.argv[sys.argv.index("--case")+1] if "--case" in sys.argv else None
     legacy = "--layout-only" in sys.argv
@@ -455,6 +510,8 @@ def main():
                 tester.layout(legacy_only=legacy)
             elif selected == "studio":
                 tester.studio_controls()
+            elif selected == "feedback":
+                tester.preview_feedback()
             elif selected == "preview-export":
                 tester.preview_and_export()
             elif selected == "interpolate":

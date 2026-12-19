@@ -697,13 +697,14 @@ class Studio:
         queue.grid_propagate(False)
         queue.columnconfigure(0, weight=1)
         queue.rowconfigure(1, weight=1)
-        toolbar = tk.Frame(queue, bg=PANEL)
+        toolbar = self.queue_toolbar = tk.Frame(queue, bg=PANEL)
         toolbar.grid(row=0, column=0, sticky="ew", padx=14, pady=(9, 8))
         self.queue_title = self.section(toolbar, "Render queue", "queue")
         self.queue_title.pack(side="left")
         self.count = self.label(toolbar, "0", SMALL, MUTED)
-        self.count.pack(side="left", padx=8)
-        filters = ttk.Combobox(
+        self.queue_empty = self.label(toolbar, "Your renders will appear here", SMALL, MUTED)
+        self.queue_collapsed = None
+        filters = self.queue_filter = ttk.Combobox(
             toolbar,
             textvariable=self.filter,
             state="readonly",
@@ -712,7 +713,6 @@ class Studio:
             font=SMALL,
             values=("All jobs", "In progress", "Completed", "Failed", "Cancelled"),
         )
-        filters.pack(side="right")
         filters.bind("<<ComboboxSelected>>", lambda e: self.refresh())
         self.cancel_queue_button = self.button(toolbar, "Cancel queue", self.cancel_all, style="Quiet")
         self.cancel_button = self.button(toolbar, "Cancel selected", self.cancel_selected, style="Stop")
@@ -744,10 +744,10 @@ class Studio:
         self.tree.bind("<Return>", lambda e: self.open_result())
         for key, color in (("done", GOOD), ("failed", BAD), ("cancelled", MUTED)):
             self.tree.tag_configure(key, foreground=color)
-        self.queue_empty = self.label(
-            listing, "", SMALL, MUTED, image=self.icon("stack", "#77808e", 23), compound="left"
+        self.filter_empty = self.label(
+            listing, "   No renders match this filter", SMALL, MUTED,
+            image=self.icon("stack", "#77808e", 23), compound="left"
         )
-        self.queue_empty.place(relx=0.5, rely=0.45, anchor="center")
         self.monitor = mon = self.box(parent)
         mon.columnconfigure(0, weight=1)
         title = tk.Frame(mon, bg=PANEL)
@@ -783,27 +783,55 @@ class Studio:
         self.message.grid(row=3, column=0, sticky="ew", padx=14, pady=(3, 7))
         mon.bind("<Configure>", lambda e: self.message.configure(wraplength=max(200, e.width - 36)))
 
+    def queue_layout(self, collapsed):
+        if self.queue_collapsed == collapsed:
+            return
+        self.queue_collapsed = collapsed
+        if collapsed:
+            self.count.pack_forget()
+            self.queue_filter.pack_forget()
+            self.listing.grid_remove()
+            self.queue_toolbar.grid_configure(rowspan=2, pady=0)
+            self.queue_empty.pack(side="right")
+        else:
+            self.queue_empty.pack_forget()
+            self.queue_toolbar.grid_configure(rowspan=1, pady=(9, 8))
+            self.count.pack(side="left", padx=8)
+            self.queue_filter.pack(side="right")
+            self.listing.grid()
+        self.queue_panel.configure(height=52 if collapsed else self.queue_height)
+
     def resize_view(self, event=None):
         if event and event.widget != self.root:
             return
         w, h = (event.width, event.height) if event else (1200, 780)
-        tight, narrow = h < 683, w < 980
+        tight, narrow = h < 720, w < 980
         self.header.configure(height=52 if tight else 66)
         self.body.pack_configure(padx=12 if narrow else 18)
         self.inspector.configure(width=298 if narrow else 346)
         self.inspector.grid_configure(padx=(10 if narrow else 14, 0))
-        self.options.grid_configure(padx=14 if narrow else 20, pady=9 if tight else 17)
+        self.options.grid_configure(padx=14 if narrow else 20, pady=6 if tight else 17)
         for index in (1, 3, 6, 7, 10, 12):
             self.options.rowconfigure(index, weight=2 if index == 12 else 1)
-        self.rule.grid_configure(pady=5 if tight else 10)
-        if tight:
-            self.edit_dest.grid_remove()
-            self.toggles.grid_remove()
-        else:
-            self.edit_dest.grid()
-            self.toggles.grid()
-        self.compact = tight
-        self.queue_panel.configure(height=max(132, min(255, round(h * 0.235))) if not tight else 124)
+        if self.compact != tight:
+            self.compact = tight
+            self.rule.grid_configure(pady=2 if tight else 10)
+            self.rates.grid_configure(pady=(3 if tight else 10, 0))
+            self.rate_note.grid_configure(pady=(3, 4) if tight else (5, 9))
+            self.toggles.grid_configure(pady=(3 if tight else 8, 0))
+            for toggle, side in zip(self.toggles.winfo_children(), ("left", "right")):
+                toggle.pack_configure(side=side if tight else "top", fill="none" if tight else "x",
+                                      ipadx=2 if tight else 0, pady=0 if tight else 3)
+            if tight:
+                self.edit_dest.grid_remove()
+            else:
+                self.edit_dest.grid()
+        self.queue_title.configure(text="  Queue" if narrow else "  Render queue")
+        self.queue_height = 124 if tight else min(255, round(h * 0.235))
+        if self.queue_collapsed is None:
+            self.queue_layout(True)
+        elif not self.queue_collapsed:
+            self.queue_panel.configure(height=self.queue_height)
         self.queue_panel.grid_configure(pady=(8 if tight else 12, 0))
         self.tree.column("stage", width=124 if narrow else 154)
         self.tree.column("source", width=80 if narrow else 100)
@@ -846,6 +874,7 @@ class Studio:
             self.pick.lift()
             self.pick.place(in_=self.transport, anchor="w", x=12, y=0, relx=0, rely=0.5)
             self.metadata.pack_configure(padx=(158, 4))
+            self.request_poster()
             if self.poster:
                 skip = max(1, math.ceil(max(self.poster.width() / w, self.poster.height() / h)))
                 self.poster_view = self.poster if skip == 1 else self.poster.subsample(skip)
@@ -856,9 +885,9 @@ class Studio:
                     h / 2,
                     fill=MUTED,
                     font=FONT,
-                    text="Reading video…" if self.preview_pending else "No preview available",
+                    text="Reading video…" if self.preview_pending else
+                         "Loading preview…" if self.poster_pending else "No preview available",
                 )
-            self.request_poster()
             return
         # An original, static set of motion trails. Keep the area behind the
         # text clear and never animate the idle view during an export.
@@ -900,19 +929,21 @@ class Studio:
             c.create_text(cx, cy + 106, text="or press Ctrl + O", font=SMALL, fill="#858d9b")
 
     def queue_view(self, jobs, visible, working, can_open, can_cancel):
+        # A filter with no matches must still be accessible to change it back.
+        self.queue_layout(not jobs and not working)
         self.count.configure(text=str(len(jobs)))
         if visible:
-            self.queue_empty.place_forget()
+            self.filter_empty.place_forget()
             if not self.tree.winfo_manager():
                 self.scroll.pack(side="right", fill="y")
                 self.tree.pack(side="left", fill="both", expand=True)
         else:
             self.scroll.pack_forget()
             self.tree.pack_forget()
-            self.queue_empty.configure(
-                text="   No renders match this filter" if jobs else "   Your renders will appear here"
-            )
-            self.queue_empty.place(relx=0.5, rely=0.45, anchor="center")
+            if jobs:
+                self.filter_empty.place(relx=0.5, rely=0.45, anchor="center")
+            else:
+                self.filter_empty.place_forget()
         if self.monitor_visible != bool(working):
             self.monitor_visible = bool(working)
             if working:

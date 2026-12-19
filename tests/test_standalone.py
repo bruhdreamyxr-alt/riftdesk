@@ -6,14 +6,37 @@ import tempfile
 import unittest
 from unittest.mock import patch
 from zipfile import ZipFile
+from zipimport import zipimporter
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import app
 import latest
+from launcher.build_standalone import write_stdlib
 from launcher.stage_release import inventory
 
 
 class PortableTests(unittest.TestCase):
+    def test_only_startup_stdlib_gets_bytecode_and_keeps_source(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            lib = root / "Lib"
+            hot = lib / "widget" / "__init__.py"
+            hot.parent.mkdir(parents=True)
+            hot.write_text("value = 42\n", encoding="utf-8")
+            (lib / "cold.py").write_text("pass\n", encoding="utf-8")
+            extra = lib / "site-packages" / "external.py"
+            extra.parent.mkdir()
+            extra.write_text("pass\n", encoding="utf-8")
+            write_stdlib(lib, root, {hot, extra})
+            archive = root / "python314.zip"
+            with ZipFile(archive) as bundle:
+                self.assertEqual(set(bundle.namelist()), {"widget/__init__.py", "widget/__init__.pyc", "cold.py"})
+            loader = zipimporter(str(archive))
+            self.assertTrue(loader.get_filename("widget").endswith(".pyc"))
+            self.assertEqual(loader.get_code("widget").co_filename, "widget/__init__.py")
+            self.assertEqual(loader.get_source("widget").strip(), "value = 42")
+            self.assertTrue(loader.get_filename("cold").endswith(".py"))
+
     def test_required_assets(self):
         files = inventory()
         self.assertIn("bin/vapoursynth/vspipe.exe", files)

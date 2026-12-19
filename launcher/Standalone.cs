@@ -1,6 +1,7 @@
 // The release EXE contains a ZIP payload and a compiled-in SHA-256 inventory.
 // No Python discovery, shell invocation, PATH dependency, or startup download.
 using System;
+using System.Collections.Generic;
 using System.Diagnostics;
 using System.Drawing;
 using System.Drawing.Drawing2D;
@@ -11,6 +12,7 @@ using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text;
 using System.Threading;
+using System.Threading.Tasks;
 using System.Windows.Forms;
 using Microsoft.Win32;
 
@@ -119,9 +121,16 @@ internal static class Standalone
         File.Delete(Shortcut);
         using (Process.Start(cleanup)) { }
     }
+    [ThreadStatic] static byte[] hashBuffer;
     static string Hash(Stream source) {
-        using (var sha = new SHA256Cng())
-            return BitConverter.ToString(sha.ComputeHash(source)).Replace("-", "").ToLowerInvariant();
+        if (hashBuffer == null) hashBuffer = new byte[262144];
+        using (var sha = new SHA256Cng()) {
+            int count;
+            while ((count = source.Read(hashBuffer, 0, hashBuffer.Length)) > 0)
+                sha.TransformBlock(hashBuffer, 0, count, null, 0);
+            sha.TransformFinalBlock(hashBuffer, 0, 0);
+            return BitConverter.ToString(sha.Hash).Replace("-", "").ToLowerInvariant();
+        }
     }
     static string Quote(string arg) {
         var result = new StringBuilder("\"");
@@ -142,13 +151,18 @@ internal static class Standalone
         using (var input = File.OpenRead(file)) return Hash(input) == expected;
     }
 
+    sealed class Asset {
+        public string Name, Target, Expected;
+        public long Size;
+    }
+
     static void Restore(string root, Action<int,string> report) {
         Directory.CreateDirectory(root);
-        using (var input = File.OpenRead(Self.Location))
-        using (var archive = new ZipArchive(input, ZipArchiveMode.Read))
+        var files = new List<Asset>();
+        var directories = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        long total, done = 0;
         using (var reader = new StreamReader(Self.GetManifestResourceStream("Files"))) {
-            long total = long.Parse(reader.ReadLine()), done = 0;
-            var lastRefresh = Stopwatch.StartNew();
+            total = long.Parse(reader.ReadLine());
             string line;
             while ((line = reader.ReadLine()) != null) {
                 string[] fields = line.Split('\t');
@@ -157,27 +171,50 @@ internal static class Standalone
                 string target = Path.GetFullPath(Path.Combine(root, name));
                 if (!target.StartsWith(root + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase))
                     throw new InvalidDataException("Unexpected package path.");
-                if (!Matches(target, size, expected)) {
-                    var entry = archive.GetEntry(name);
-                    if (entry == null || entry.Length != size) throw new InvalidDataException(name);
-                    Directory.CreateDirectory(Path.GetDirectoryName(target));
-                    string tmp = target + "." + Guid.NewGuid().ToString("N") + ".part";
-                    try {
-                        using (var output = new FileStream(tmp, FileMode.CreateNew, FileAccess.Write, FileShare.None))
-                        using (var src = entry.Open()) src.CopyTo(output, 262144);
-                        if (!Matches(tmp, size, expected)) throw new InvalidDataException("Damaged asset: " + name);
-                        if (File.Exists(target)) File.Replace(tmp, target, null);
-                        else File.Move(tmp, target);
-                    } finally { if (File.Exists(tmp)) File.Delete(tmp); }
-                }
-                done += size;
-                if (report != null && lastRefresh.ElapsedMilliseconds >= 50) {
-                    lastRefresh.Restart();
-                    report((int)(100L * done / total), "Verifying models and tools");
-                }
+                string parent = Path.GetDirectoryName(target);
+                if (directories.Add(parent)) NoLinks(parent);
+                files.Add(new Asset { Name = name, Target = target, Size = size, Expected = expected });
             }
-            if (done != total) throw new InvalidDataException("Incomplete app package.");
         }
+        // Start large models first. On a warm launch no thread opens the ZIP.
+        // Each worker has an independent reader because ZipArchive shares its seek position.
+        files.Sort((a, b) => b.Size.CompareTo(a.Size));
+        var lastRefresh = Stopwatch.StartNew();
+        var options = new ParallelOptions { MaxDegreeOfParallelism = Math.Min(4, Environment.ProcessorCount) };
+        using (var readers = new ThreadLocal<ZipArchive>(() =>
+                new ZipArchive(File.OpenRead(Self.Location), ZipArchiveMode.Read), true)) {
+            try {
+                Parallel.ForEach(files, options, file => {
+                    if (!Matches(file.Target, file.Size, file.Expected)) RestoreAsset(file, readers.Value);
+                    lock (lastRefresh) {
+                        done += file.Size;
+                        if (report != null && lastRefresh.ElapsedMilliseconds >= 50) {
+                            lastRefresh.Restart();
+                            report((int)(100L * done / total), "Verifying models and tools");
+                        }
+                    }
+                });
+            } catch (AggregateException ex) {
+                throw new IOException(ex.GetBaseException().Message, ex);
+            } finally {
+                foreach (var archive in readers.Values) archive.Dispose();
+            }
+        }
+        if (done != total) throw new InvalidDataException("Incomplete app package.");
+    }
+
+    static void RestoreAsset(Asset file, ZipArchive archive) {
+        var entry = archive.GetEntry(file.Name);
+        if (entry == null || entry.Length != file.Size) throw new InvalidDataException(file.Name);
+        Directory.CreateDirectory(Path.GetDirectoryName(file.Target));
+        string tmp = file.Target + "." + Guid.NewGuid().ToString("N") + ".part";
+        try {
+            using (var output = new FileStream(tmp, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+            using (var src = entry.Open()) src.CopyTo(output, 262144);
+            if (!Matches(tmp, file.Size, file.Expected)) throw new InvalidDataException("Damaged asset: " + file.Name);
+            if (File.Exists(file.Target)) File.Replace(tmp, file.Target, null);
+            else File.Move(tmp, file.Target);
+        } finally { if (File.Exists(tmp)) File.Delete(tmp); }
     }
 
     // Scale every logical coordinate and font together. System DPI awareness
@@ -279,7 +316,18 @@ internal static class Standalone
 
     static LauncherWindow SetupWindow(bool replacing) {
         var dialog = new LauncherWindow("RiftDesk Setup", 606, 335);
-        dialog.Heading("RiftDesk", "Frame interpolation  ·  36 Vulkan models");
+        long cacheMB;
+        int models = 0;
+        using (var reader = new StreamReader(Self.GetManifestResourceStream("Files"))) {
+            cacheMB = (long.Parse(reader.ReadLine()) + 999999L) / 1000000L;
+            string row;
+            while ((row = reader.ReadLine()) != null) {
+                string name = row.Split('\t')[2];
+                if ((name.StartsWith("bin/vulkan426/rife-v") || name.StartsWith("models/rife-v")) &&
+                    name.EndsWith("/flownet.bin")) models++;
+            }
+        }
+        dialog.Heading("RiftDesk", "Frame interpolation  ·  " + models + " Vulkan models");
         dialog.Rule(94);
         dialog.Copy(replacing ? "Existing installation" : "Install for this account",
             25, 111, 351, 27, 17, Primary, true);
@@ -294,7 +342,7 @@ internal static class Standalone
         dialog.Choice("Run portable", DialogResult.No, 396, 222, 182, ControlFill, Primary);
         dialog.Rule(283);
         long appMB = (new FileInfo(Self.Location).Length + 999999L) / 1000000L;
-        dialog.Copy("Both modes cache 1.1 GB. Installing adds a " + appMB + " MB copy.",
+        dialog.Copy("Both modes cache " + cacheMB + " MB. Installing adds a " + appMB + " MB copy.",
             26, 294, 448, 28, 13, Secondary, false);
         dialog.CancelButton = dialog.Choice("Cancel", DialogResult.Cancel, 498, 288, 90, Background, Secondary);
         return dialog;
@@ -322,11 +370,7 @@ internal static class Standalone
         }
     }
 
-    static void Prepare(string root, string build, bool check, bool install, bool update) {
-        if (check) {
-            PrepareFiles(root,build,true,false,false,null);
-            return;
-        }
+    static Process PrepareAndOpen(string root, string build, bool install, bool update, ProcessStartInfo start) {
         using (var dialog = new LauncherWindow("RiftDesk", 484, 165)) {
             dialog.ControlBox = false;
             dialog.Heading(install ? "Installing RiftDesk" : "Opening RiftDesk", "Preparing local files");
@@ -348,9 +392,22 @@ internal static class Standalone
             // Keep the window responsive during hashing, extraction and the
             // installer copy. The worker owns the mutex and the shell COM calls.
             Exception failure = null;
+            Process child = null;
             bool done = false;
             var worker = new Thread((ThreadStart)delegate {
-                try { PrepareFiles(root,build,false,install,update,report); }
+                try {
+                    PrepareFiles(root,build,false,install,update,report);
+                    report(100, "Opening workspace…");
+                    child = Process.Start(start);
+                    if (child == null) throw new IOException("Cannot launch the included runtime.");
+                    // Keep the startup message until the desktop window takes over.
+                    // Never leave a hung process blocking the installer indefinitely.
+                    var waiting = Stopwatch.StartNew();
+                    while (waiting.ElapsedMilliseconds < 10000 && !child.WaitForExit(40)) {
+                        child.Refresh();
+                        if (child.MainWindowHandle != IntPtr.Zero) break;
+                    }
+                }
                 catch (Exception ex) { failure = ex; }
                 finally {
                     dialog.BeginInvoke((MethodInvoker)delegate { done = true; dialog.Close(); });
@@ -363,7 +420,11 @@ internal static class Standalone
             };
             dialog.ShowDialog();
             worker.Join();
-            if (failure != null) throw failure;
+            if (failure != null) {
+                if (child != null) child.Dispose();
+                throw failure;
+            }
+            return child;
         }
     }
 
@@ -396,7 +457,7 @@ internal static class Standalone
                 if (choice == DialogResult.Cancel) return 0;
                 install = choice == DialogResult.Yes;
             }
-            Prepare(root, build, check, install, postUpdate && installed);
+            if (check) PrepareFiles(root,build,true,false,false,null);
             if (Array.IndexOf(args,"--launcher-self-test") >= 0) return 0;
             string runtime = Path.Combine(root, "runtime");
             var start = new ProcessStartInfo(Path.Combine(runtime, "pythonw.exe"));
@@ -411,7 +472,8 @@ internal static class Standalone
             start.EnvironmentVariables["RIFTDESK_PORTABLE_EXE"] = install ? Installed : Self.Location;
             start.Arguments = "-I -B -X utf8 " + Quote(Path.Combine(root, verify ? "verify_bundle.py" : "RiftDesk.pyw"));
             for (int i = verify ? 1 : 0; i < args.Length; ++i) start.Arguments += " " + Quote(args[i]);
-            using (var child = Process.Start(start)) {
+            using (var child = check ? Process.Start(start) :
+                   PrepareAndOpen(root, build, install, postUpdate && installed, start)) {
                 if (child == null) throw new IOException("Cannot launch the included runtime.");
                 if (check) { child.WaitForExit(); return child.ExitCode; }
                 if (postUpdate && child.WaitForExit(5000)) return child.ExitCode;

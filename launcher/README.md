@@ -2,6 +2,8 @@
 
 The release asset is **RiftDesk.exe**. The Python and Tcl/Tk runtime, tools, models, sample, and application are inside the executable. It validates each file against a compiled SHA-256 manifest and prepares a per-user copy in `%LOCALAPPDATA%\RiftDesk\Builds\<build-id>`. Each build gets a separate directory. The launcher starts the bundled interpreter with an isolated module path. The optional PyTorch runtime has a separate import step for NVIDIA users.
 
+The launcher uses up to four workers to verify the full inventory, opening the embedded archive only for missing or damaged files. The build also includes precompiled copies of the standard library modules imported by the desktop. These are covered by the same inventory as the rest of the runtime.
+
 ## Rebuild
 
 Use Windows x64, CPython 3.14 with Tcl/Tk, and the .NET Framework 4.x C# compiler. No NuGet, PyInstaller, or system-wide installation is part of the distributed app. For a rebuilt version, start with the verified dependency folders from a previous standalone build. **Setup → App folder** opens the local build containing them. Use the extraction script below to stage only the currently supported dependencies.
@@ -34,6 +36,16 @@ Get-Content C:\Build\fresh-test\checks.jsonl
 ```
 
 This creates the native windows offscreen and runs a real short render on every bundled Vulkan model, VapourSynth RIFE and DAIN. Exit code 0 and `passed.txt` indicate success. The NVIDIA-only runtime needs separate hardware testing.
+
+## Startup measurements
+
+Run the following from the repository root with a trusted EXE and a fresh directory. Windows PowerShell loads the launcher's file check and runs the bundled desktop with a hidden window. It also verifies recovery from a same-size change to a file in the isolated copy. Keep the output separate from your installed build.
+
+```powershell
+powershell.exe -NoProfile -File tests\measure_startup.ps1 -Exe C:\Build\dist\RiftDesk.exe -NewDirectory C:\Build\startup-test
+```
+
+Compare the first run separately from the median of the five warm runs. These timings exclude Windows starting the launcher process and drawing the progress dialog.
 
 ## Updates
 

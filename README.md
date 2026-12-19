@@ -12,6 +12,12 @@
 
 NVIDIA cards also work with Vulkan. The EXE includes the Practical-RIFE 4.26 checkpoint. The separate **[CUDA runtime](CUDA-SETUP.md)** is optional and used by both optional NVIDIA backends.
 
+## New in 0.8.4
+
+- **Faster startup.** RiftDesk checks bundled files in parallel and ships precompiled Python libraries for the desktop. The opening message stays visible while the workspace loads.
+- **More room for video.** The empty queue takes one line and expands when there's a job. Keep audio and Protect scene cuts remain visible on smaller screens.
+- **Clearer previews.** The first preview starts as soon as the clip is ready. Match source tells you when a clip will use Lossless RGB instead.
+
 ## New in 0.8.3
 
 - **Match source** keeps original frames in their source YUV format for supported SDR videos. It encodes generated frames with the same range, matrix and chroma sampling. RGB and unsupported formats use Lossless RGB. See [matching source colors](START-HERE.md#matching-source-colors).

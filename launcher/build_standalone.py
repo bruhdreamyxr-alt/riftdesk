@@ -4,12 +4,16 @@ import argparse
 import hashlib
 import json
 import os
+import py_compile
 import shutil
 import subprocess
 import sys
 import tempfile
 from zipfile import ZipFile, ZIP_DEFLATED
-from stage_release import inventory
+if __package__:
+    from .stage_release import inventory
+else:
+    from stage_release import inventory
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent
@@ -23,6 +27,35 @@ GITHUB_MAX = 2**31
 def digest(file):
     with file.open("rb") as stream:
         return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+def startup_sources():
+    """Trace the desktop imports without opening a window or loading site packages."""
+    probe = """import sys, json
+sys.path.insert(0, sys.argv[1])
+import desktop
+print(json.dumps([m.__spec__.origin for m in tuple(sys.modules.values())
+                  if getattr(m, '__spec__', None) and (m.__spec__.origin or '').endswith('.py')]))
+"""
+    result = subprocess.check_output([sys.executable, "-I", "-B", "-S", "-c", probe, str(ROOT)])
+    return {Path(name) for name in json.loads(result)}
+
+
+def write_stdlib(lib, scratch, startup):
+    # zipimport cannot cache bytecode on disk. Build it once for the startup
+    # modules only. Keep the source available to tracebacks and inspect.
+    cache = scratch / "module.pyc"
+    with ZipFile(scratch / "python314.zip", "w", compression=ZIP_DEFLATED) as archive:
+        for folder in (lib, *(f for f in lib.iterdir() if f.is_dir() and f.name not in
+                           {"__pycache__", "site-packages", "test", "idlelib", "ensurepip", "venv", "turtledemo"})):
+            for path in sorted(folder.glob("*.py") if folder == lib else folder.rglob("*.py")):
+                member = path.relative_to(lib).as_posix()
+                archive.write(path, member)
+                if path in startup:
+                    # The launcher's SHA-256 inventory covers the entire archive.
+                    py_compile.compile(str(path), cfile=str(cache), dfile=member, doraise=True,
+                                       optimize=0, invalidation_mode=py_compile.PycInvalidationMode.UNCHECKED_HASH)
+                    archive.write(cache, member + "c")
 
 
 def collect(payload, scratch):
@@ -64,12 +97,7 @@ def collect(payload, scratch):
         for path in (python / "tcl" / sub).rglob("*"):
             if path.is_file() and "demos" not in path.parts:
                 files["runtime/" + path.relative_to(python).as_posix()] = path
-    lib = python / "Lib"
-    with ZipFile(scratch / "python314.zip", "w", compression=ZIP_DEFLATED) as archive:
-        for folder in (lib, *(f for f in lib.iterdir() if f.is_dir() and f.name not in
-                           {"__pycache__", "site-packages", "test", "idlelib", "ensurepip", "venv", "turtledemo"})):
-            for path in sorted(folder.glob("*.py") if folder == lib else folder.rglob("*.py")):
-                archive.write(path, path.relative_to(lib).as_posix())
+    write_stdlib(python / "Lib", scratch, startup_sources())
     (scratch / "python314._pth").write_text("python314.zip\nDLLs\n..\n", encoding="ascii")
     for name in ("python314.zip", "python314._pth"):
         files["runtime/" + name] = scratch / name
