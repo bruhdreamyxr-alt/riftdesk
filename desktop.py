@@ -20,7 +20,7 @@ import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 
 from app import ALLOWED_EXT, CONTROL, MAX_ACTIVE, MAX_BYTES, ROOT, TERMINAL, App, clean_error
-from pipeline import probe, output_frames
+from pipeline import probe, output_frames, source_rgb
 
 from studio import (Studio, BG, PANEL, BORDER, TEXT, MUTED, ACCENT, LIVE,
                     GOOD, WARN, BAD)
@@ -289,7 +289,7 @@ class Desktop(Studio):
                     args = ["-filter_threads", "1", *_VIDEO_INPUT, "-max_pixels", str(_PIXELS),
                             "-threads", "2", "-ss", str(min(1., info["duration"]*.12)),
                             "-i", str(path.resolve()), "-map", f'0:{info["video_index"]}', "-an","-sn","-dn",
-                            "-vf", f"scale={width}:{height}:flags=bicubic,format=rgb24",
+                            "-vf", f"{source_rgb(info)},scale={width}:{height}:flags=bicubic,format=rgb24",
                             "-frames:v","1","-threads:v","1","-f","rawvideo","frame.rgb"]
                     start = time.monotonic()
                     _run(ffmpeg, args, 1, lambda _:None, lambda:cancel.is_set() or time.monotonic()-start>10,
@@ -1525,10 +1525,11 @@ def _comparison_frames(app, job, folder, stopped):
     width = max(1, min(400, round(225 * ratio)))
     height = max(1, min(225, round(400 / ratio)))
     scale = f"scale={width}:{height}:flags=bicubic,format=rgb24"
+    exported = probe(app.ffprobe, job.output, cancelled=stopped)
     filters = ["setpts=PTS-STARTPTS"]
     if info["interlaced"]:
         filters.append("bwdif=mode=send_frame:parity=auto:deint=all")
-    filters.extend([f"fps=fps={job.sourceRate}:start_time=0:round=near", scale])
+    filters.extend([f"fps=fps={job.sourceRate}:start_time=0:round=near", source_rgb(info), scale])
     source, target = Fraction(job.sourceRate), Fraction(job.targetRate)
     # Never retain more source frames than playback could reference.
     needed = int((job.frames - 1) * source / target) + 1
@@ -1536,7 +1537,7 @@ def _comparison_frames(app, job, folder, stopped):
     counts = []
     for path, stream, start, vf, count, name in (
             (job.input, info["video_index"], seek, ",".join(filters), needed, "source"),
-            (job.output, 0, None, scale, job.frames, "render")):
+            (job.output, 0, None, source_rgb(exported) + "," + scale, job.frames, "render")):
         args = ["-filter_threads", "2", *_VIDEO_INPUT, "-max_pixels", str(_PIXELS),
                 "-threads", "2", *(["-ss", f"{start:.9f}"] if start is not None else []),
                 "-i", str(path), "-map", f"0:{stream}", "-an", "-sn", "-dn",

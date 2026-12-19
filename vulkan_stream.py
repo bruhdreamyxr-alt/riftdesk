@@ -8,7 +8,7 @@ import threading
 import time
 from contextlib import suppress
 
-from pipeline import RawFrameStream
+from pipeline import RawFrameStream, system_resources
 from engine import _sequence, _reuse_plan
 import vulkan_profile
 
@@ -28,6 +28,30 @@ def _digest(path):
         for block in iter(lambda: f.read(1024 * 1024), b""):
             digest.update(block)
         return digest.hexdigest()
+
+
+def _prediction_reuse(slots, factor, frame_bytes):
+    """Map repeated predictions to their first output slot, both 1-based.
+
+    _reuse_plan compares full PNGs and assigns distinct IDs to ordered pairs.
+    Only binary multipliers have the same exact timestep at every occurrence.
+    Keep the classic packed-file path if the unique predictions won't fit.
+    """
+    first, replay = {}, {}
+    for index, pair in enumerate(slots):
+        if pair is None:
+            continue  # static image, cut or final hold
+        base = index * factor + 1
+        original = first.setdefault(pair, base)
+        if original != base:
+            for step in range(1, factor):
+                replay[base + step] = original + step
+    if replay:
+        available = system_resources()[1] or 0
+        budget_mib = min(256, available // 16, max(0, available - 2560))
+        if len(set(replay.values())) * frame_bytes > budget_mib * 1024**2:
+            return None
+    return replay
 
 
 def request(path, width, height, n, count, workers, holds):
@@ -84,13 +108,15 @@ class VulkanWorker:
             return None
         sizes = [0] * n
         _sequence(source, n, cancelled, dimensions=(width, height), sizes=sizes)
-        # Preserve the existing fast path for loops with repeated moving pairs.
+        replay = {}
         plan = (_reuse_plan(source, sizes, cuts, count, cancelled)
                 if count % n == 0 and count // n in (2, 4, 8, 16) else None)
         if plan is not None:
             packed, slots = plan
-            moving = [s for s in slots if s is not None]
-            if not packed or len(moving) != len(set(moving)):
+            if not packed:
+                return None
+            replay = _prediction_reuse(slots, count // n, width * height * 3)
+            if replay is None:
                 return None
 
         def frames(finished):
@@ -99,9 +125,11 @@ class VulkanWorker:
                     raise InterruptedError
                 try:
                     yield from self._render(model, source, width, height, n, count, gpu,
-                                            threads, holds, progress, cancelled, selected, finished)
+                                            threads, holds, progress, cancelled, selected, finished, replay)
                 except InterruptedError:
                     raise
+                except MemoryError:
+                    raise WorkerFailure("Insufficient memory for RGB streaming. Retrying with classic RIFE.") from None
                 except (OSError, WorkerFailure, struct.error) as exc:
                     if cancelled():
                         raise InterruptedError from None
@@ -112,7 +140,7 @@ class VulkanWorker:
         return RawFrameStream(frames, width, height, count)
 
     def _render(self, model, source, width, height, n, count, gpu, threads, holds,
-                progress, cancelled, selected, finished):
+                progress, cancelled, selected, finished, replay=None):
         key = (str(model), gpu)
         if self.timer:
             self.timer.cancel()
@@ -148,7 +176,12 @@ class VulkanWorker:
             limit = int(threads.split(":")[1])
             workers = vulkan_profile.select_threads(profile, limit, self.queues, frames=count-n)
             selected(workers)
-            proc.stdin.write(request(source, width, height, n, count, workers, holds))
+            # Ask the worker for inexpensive placeholders instead of re-running
+            # the network. Consume every placeholder to keep the pipe aligned.
+            replay = replay or {}
+            originals, cached = set(replay.values()), {}
+            skip = set(holds).union(replay) if replay else holds
+            proc.stdin.write(request(source, width, height, n, count, workers, skip))
             proc.stdin.flush()
             progress(0, count, 0)
             begin = time.monotonic()
@@ -160,13 +193,15 @@ class VulkanWorker:
                 if last - last_report >= .25:
                     progress(i, count, round(i / max(.001, last - start), 2))
                     last_report = last
-                yield buf
+                if i in originals:
+                    cached[i] = bytes(buf)  # next readinto overwrites the buffer
+                yield cached[replay[i]] if i in replay else buf
             magic, generated = _STATUS.unpack(proc.stdout.read(_STATUS.size))
             if magic != 0x52444631 or generated > count or proc.poll() is not None:
                 raise WorkerFailure("Invalid worker response.")
             if cancelled():
                 raise InterruptedError
-            if limit >= 2:
+            if limit >= 2 and not replay:
                 vulkan_profile.record_run(profile, workers, generated, time.monotonic()-begin, self.queues)
             progress(count, count, round(count / max(.001, time.monotonic()-start), 2))
             success = True

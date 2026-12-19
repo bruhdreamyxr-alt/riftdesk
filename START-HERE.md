@@ -4,9 +4,17 @@
 2. The EXE includes Python, Tcl/Tk, FFmpeg, ffprobe, 36 RIFE v4 Vulkan models, VapourSynth with IMWRI and RIFE, DAIN, and the Practical-RIFE 4.26 checkpoint. Use Vulkan with a compatible AMD, Intel or NVIDIA GPU and driver. The optional NVIDIA PyTorch and TensorRT backends require the [optional CUDA runtime](CUDA-SETUP.md).
 3. Choose **Try sample** or drop a video into **Source**. **Add videos** and **Ctrl+O** also open the file picker. Start with **RIFE 4.26 Vulkan**, **2×**, **Auto GPU**, and **Lossless RGB**. Choose **Fast** for a smaller, more widely compatible file. The demo should export at **24 fps**.
 
+### Matching source colors
+
+Use **Lossless RGB** for the closest match to the decoded SDR source. The app reads the source matrix and range when converting video to full-range RGB. It keeps supported primaries and transfer curves on export. For smaller MP4 presets, RiftDesk converts back to YUV and tags the output matrix and levels. Those presets use chroma subsampling and lossy compression.
+
+Missing source tags can lead different players to interpret the same file differently. Compare the same instant in the same player, preferably on an original frame. With 2× interpolation the first, third and fifth output frames correspond to the first three normalized input frames. Generated frames estimate motion. The current workflow uses 8-bit SDR and does not preserve HDR.
+
 ### CPU, GPU and memory
 
 With **RIFE 4.26 Vulkan** and **Auto GPU**, the GPU generates new frames. The CPU prepares frames and feeds FFmpeg for encoding. When spare memory and CPU cores are available, the streaming worker loads the next source frame and sends a finished frame in the background. The extra two RGB buffers use about 12 MiB at 1080p. No separate switch is needed. The worker keeps the same resolution and model even when memory is tight.
+
+For loops, RiftDesk can keep interpolated RGB frames in memory and replay them when the same two frames appear in the same order at the same interpolation time. This works with RIFE 4.26 Vulkan at 2×, 4×, 8× and 16×. It checks the full source frames and skips scene cuts. The cache uses at most 256 MiB and scales down with free memory.
 
 ## Running a source checkout
 
@@ -42,11 +50,13 @@ For the standalone app, choose **Setup → GitHub releases**, download the lates
 
 In the installed or portable EXE, open **Setup → Check for updates**. Allow the download, then confirm installation. RiftDesk checks GitHub’s SHA-256 digest, checks the version, runs a startup test and replaces the current EXE. It restarts automatically. The new EXE includes its matching runtime, models and tools. If startup fails, the updater attempts to restore the previous EXE. Keep room for a second download, backup and expanded cache. Old caches can remain after upgrades. The optional NVIDIA runtime and external TensorRT packages are separate.
 
+Starting with 0.8.2, the updater waits for temporary Windows file locks. If prompted, close other copies of RiftDesk and choose **Retry**. **Cancel** keeps the installed version and discards the download. If an older updater shows **WinError 5**, close RiftDesk and download the [latest EXE](https://github.com/bruhdreamyxr-alt/riftdesk/releases/latest/download/RiftDesk.exe). Run it and choose **Install RiftDesk** to update your installation.
+
 For private releases, install GitHub CLI in its standard Windows location and sign in once with `gh auth login` using an account with access. Offline rendering needs no login. Users of the 0.7.1 standalone EXE should download the latest RiftDesk.exe once to enable in-app updates.
 
 To uninstall, open Windows Settings → Apps → Installed apps → RiftDesk → Uninstall. Videos, settings and optional CUDA files are retained.
 
-For older folder installations, open **Setup → Check for updates** in RiftDesk to check the pinned private GitHub repository. RiftDesk uses the account already signed in to **GitHub CLI**. Sign in with `gh auth login` in a terminal if you're not signed in; RiftDesk never asks you for a token. Download and install only after the app asks, then reopen RiftDesk. App files update separately from your launcher, exports, settings, and AI models. If you installed a copy before 0.4 and still use the old shortcut, use the Windows Start menu to open the EXE edition once it is installed.
+For older folder installations, use the standalone EXE to migrate to the current build. Open RiftDesk from the Windows Start menu after installing.
 
 ## Manual Vulkan setup for source builds
 

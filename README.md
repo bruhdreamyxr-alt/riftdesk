@@ -12,6 +12,14 @@
 
 NVIDIA cards also work with Vulkan. The EXE includes the Practical-RIFE 4.26 checkpoint. The separate **[CUDA runtime](CUDA-SETUP.md)** is optional and used by both optional NVIDIA backends.
 
+## New in 0.8.2
+
+- **Color preservation.** SDR exports keep supported source primaries and transfer curves. Lossless RGB stores full-range RGB. The comparison viewer converts both sides to RGB before resizing so colors can be compared on the same basis.
+- **Full-resolution interpolation.** The RIFE 4.26 Vulkan worker combines four groups of GPU operations to reduce memory traffic. It keeps the model weights, resolution and intermediate rounding. See the [1080p comparisons](native/BENCHMARKS.md).
+- **HD scratch files.** Lossless PNG compression now uses differences between adjacent rows to reduce temporary storage on detailed footage.
+- **Repeated motion.** RIFE 4.26 Vulkan can reuse exact predictions in memory for loops at 2×, 4×, 8× and 16×. The cache adapts to available RAM and has a 256 MiB ceiling.
+- **Windows updates.** Temporary locks now trigger automatic retries during replacement. For persistent locks, the updater offers **Retry** and **Cancel**. If an older version shows **WinError 5**, close RiftDesk and run the latest installer once. See [updates and removal](START-HERE.md#updates-and-removal).
+
 ## New in 0.8.1
 
 ![RiftDesk showing a source clip and the new render settings panel](docs/workspace.png)
@@ -21,7 +29,7 @@ NVIDIA cards also work with Vulkan. The EXE includes the Practical-RIFE 4.26 che
 - **Settings and setup.** Choose a GPU, audio and scene-cut options in **Settings**. Open **Setup** to check local tools and install updates.
 - **CPU and GPU overlap.** RIFE 4.26 Vulkan can prepare the next input frame and send finished RGB frames to FFmpeg while the GPU interpolates. It uses bounded buffers and checks available memory before enabling this work. Speed varies by clip and hardware.
 
-To upgrade from 0.8.0, open **Setup → Check for updates**. The private repository requires GitHub CLI signed in with repository access. Users on 0.7.1 or earlier can download the latest EXE directly.
+To upgrade from 0.8.0 or later, open **Setup → Check for updates**. Users on 0.7.1 or earlier can download the latest EXE directly.
 
 ## New in 0.8.0
 

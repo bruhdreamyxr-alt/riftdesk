@@ -111,7 +111,7 @@ def portable_install(path, progress, cancelled):
                 raise InterruptedError
             h.update(block)
         if h.hexdigest() != CUDA_SHA256:
-            raise ValueError("Wrong CUDA archive. Download RiftDesk-CUDA-runtime.zip from the 0.7.1 release.")
+            raise ValueError("Wrong CUDA archive. Download RiftDesk-CUDA-runtime.zip from the matching RiftDesk release.")
         with ZipFile(handle) as archive, tempfile.TemporaryDirectory(dir=root.parent) as tmp:
             dest = Path(tmp) / "runtime"
             entries = archive.infolist()

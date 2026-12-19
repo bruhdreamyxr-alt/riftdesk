@@ -19,6 +19,7 @@ class PortableTests(unittest.TestCase):
         self.assertIn("bin/vapoursynth/vspipe.exe", files)
         self.assertIn("bin/dain/dain-ncnn-vulkan.exe", files)
         self.assertIn("bin/vulkan426/rife-ncnn-vulkan.exe", files)
+        self.assertIn("bin/vulkan426/rift-vulkan.exe", files)
         self.assertIn("bin/ffmpeg.exe", files)
         self.assertIn("bin/ffprobe.exe", files)
         self.assertEqual(files["Practical-RIFE/train_log/flownet.pkl"][0], latest._SHA256)

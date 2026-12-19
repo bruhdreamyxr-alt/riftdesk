@@ -26,6 +26,37 @@ REPO = "repos/bruhdreamyxr-alt/riftdesk"
 LATEST = REPO + "/releases/latest"
 MAX_METADATA = 1024 * 1024
 HIDDEN = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+LOCK_TIMEOUT = 10
+
+
+class UpdateLocked(RuntimeError):
+    """Windows still has one of the update files open."""
+
+
+def _retry_locked(operation, recheck=None):
+    # Windows reports a destination held open for reading as ACCESS_DENIED,
+    # while the same lock on the staged EXE gives SHARING_VIOLATION.
+    deadline = None
+    delay = .15
+    while True:
+        try:
+            if deadline is not None and recheck is not None:
+                recheck()
+            return operation()
+        except OSError as exc:
+            if getattr(exc, "winerror", None) not in (5, 32, 33, 1224):
+                raise
+            now = time.monotonic()
+            if deadline is None:
+                deadline = now + LOCK_TIMEOUT
+            remaining = deadline - now
+            if remaining <= 0:
+                raise UpdateLocked(
+                    "Windows couldn't access the RiftDesk files. Close other copies of RiftDesk "
+                    "and check that you can write to the app folder."
+                ) from exc
+            time.sleep(min(delay, remaining))
+            delay = min(delay * 2, 1.)
 
 
 @dataclass(frozen=True)
@@ -46,7 +77,7 @@ class Plan:
     previous_hash: str
 
     def discard(self):
-        self.stage.unlink(missing_ok=True)
+        _retry_locked(lambda: self.stage.unlink(missing_ok=True))
 
 
 class _ReleaseRedirect(HTTPRedirectHandler):
@@ -88,6 +119,7 @@ def _metadata():
             raw = source.read(MAX_METADATA + 1)
         private = False
     except HTTPError as exc:
+        exc.close()
         if exc.code not in (401, 403, 404, 429):
             raise ValueError("GitHub could not provide release information. Try again later.") from None
         result = subprocess.run(**_gh(LATEST, "application/vnd.github+json"), timeout=35, stdout=subprocess.PIPE)
@@ -199,10 +231,14 @@ def stage_update(root, release, report, cancelled):
         raise
 
 
-def _validate(plan):
-    if (plan.target != _launcher() or plan.stage.parent != plan.target.parent or
+def _validate_paths(plan):
+    if (plan.target != _launcher() or _safe(plan.stage) == plan.target or plan.stage.parent != plan.target.parent or
             not plan.stage.name.startswith(".rift-update-") or plan.stage.suffix != ".exe"):
         raise ValueError("The staged file is outside this RiftDesk installation.")
+
+
+def _validate(plan):
+    _validate_paths(plan)
     _verify(plan.stage, plan.release)
     if _digest(plan.target) != plan.previous_hash:
         raise ValueError("The installed app has changed. Check for updates again.")
@@ -211,9 +247,11 @@ def _validate(plan):
 def schedule_install(plan):
     """Check the bundled UI first. Never close a working app on a failed preflight."""
     try:
-        _validate(plan)
-        probe = subprocess.run([str(plan.stage), "--smoke-ui"], stdin=subprocess.DEVNULL,
-                               timeout=480, creationflags=HIDDEN)
+        def preflight():
+            _validate(plan)
+            return subprocess.run([str(plan.stage), "--smoke-ui"], stdin=subprocess.DEVNULL,
+                                  timeout=480, creationflags=HIDDEN)
+        probe = _retry_locked(preflight)
         if probe.returncode:
             raise ValueError("The new app failed its startup test. Your existing copy is unchanged.")
         payload = json.dumps([os.getpid(), str(plan.stage), vars(plan.release), plan.previous_hash]).encode()
@@ -227,30 +265,81 @@ def schedule_install(plan):
         raise
 
 
-def _replace(plan):
+def _prepare_backup(plan, backup):
     _validate(plan)
-    backup = plan.stage.with_suffix(".backup")
     try:
         os.link(plan.target, backup)
     except OSError:
-        with backup.open("xb") as dest, plan.target.open("rb") as source:
-            shutil.copyfileobj(source, dest, length=1024 * 1024)
-    try:
-        os.replace(plan.stage, plan.target)
-    except BaseException:
-        backup.unlink(missing_ok=True)
-        raise
+        dest = backup.open("xb")
+        try:
+            with dest, plan.target.open("rb") as source:
+                shutil.copyfileobj(source, dest, length=1024 * 1024)
+        except BaseException:
+            backup.unlink(missing_ok=True)
+            raise
+
+
+def _replace(plan, retry=None):
+    backup = plan.stage.with_suffix(".backup")
+    while True:
+        try:
+            _retry_locked(lambda: _prepare_backup(plan, backup))
+            try:
+                # Keep a single backup, but verify both files again after any wait.
+                _retry_locked(lambda: os.replace(plan.stage, plan.target), lambda: _validate(plan))
+            except BaseException:
+                _retry_locked(lambda: backup.unlink(missing_ok=True))
+                raise
+            break
+        except UpdateLocked:
+            if retry is None:
+                raise
+            if not retry(plan.target):
+                _validate_paths(plan)
+                plan.discard()
+                return
     try:
         # --post-update refreshes the Windows registration if installed, skips
         # setup if portable, and reports early runtime startup failures.
-        child = subprocess.run([str(plan.target), "--post-update"], creationflags=HIDDEN, timeout=480)
+        child = _retry_locked(lambda: subprocess.run(
+            [str(plan.target), "--post-update"], creationflags=HIDDEN, timeout=480),
+            lambda: _verify(plan.target, plan.release))
         if child.returncode:
             raise RuntimeError("The updated app could not start.")
     except Exception:
-        os.replace(backup, plan.target)
-        subprocess.Popen([str(plan.target), "--post-update"], creationflags=HIDDEN)
+        def restore():
+            if _digest(backup) != plan.previous_hash:
+                raise RuntimeError("The backup changed. Reinstall RiftDesk from the official release.")
+            os.replace(backup, plan.target)
+        try:
+            _retry_locked(restore)
+        except (UpdateLocked, OSError) as exc:
+            raise RuntimeError(
+                "The update couldn't start and Windows blocked recovery. Close RiftDesk and reinstall "
+                f"from the official release. The previous copy is saved here.\n\n{backup}"
+            ) from exc
+        def relaunch():
+            if _digest(plan.target) != plan.previous_hash:
+                raise RuntimeError("The restored app changed. Reinstall RiftDesk from the official release.")
+            return subprocess.Popen([str(plan.target), "--post-update"], creationflags=HIDDEN)
+        _retry_locked(relaunch)
         raise RuntimeError("The update did not start. RiftDesk restored the previous version.") from None
-    backup.unlink(missing_ok=True)
+    try:
+        _retry_locked(lambda: backup.unlink(missing_ok=True))
+    except (UpdateLocked, OSError) as exc:
+        raise RuntimeError(f"RiftDesk updated successfully. Windows couldn't remove this backup. "
+                           f"You can delete it later.\n\n{backup}") from exc
+
+
+def _retry_prompt(target):
+    import ctypes
+    message = (
+        "Windows is blocking the update. Your current copy is unchanged.\n\n"
+        "Close other copies of RiftDesk, wait for any file scans to finish, then choose Retry. "
+        "Check that you can write to the folder below. Cancel discards the download.\n\n"
+        f"{target.parent}"
+    )
+    return ctypes.windll.user32.MessageBoxW(None, message, "RiftDesk update", 0x35) == 4  # IDRETRY
 
 
 def _apply():
@@ -274,7 +363,7 @@ def _apply():
                 raise TimeoutError("RiftDesk is still open. Close all windows before updating.")
         finally:
             kernel.CloseHandle(wintypes.HANDLE(process))
-    _replace(plan)
+    _replace(plan, _retry_prompt)
 
 
 if __name__ == "__main__" and sys.argv[1:] == ["--apply"]:

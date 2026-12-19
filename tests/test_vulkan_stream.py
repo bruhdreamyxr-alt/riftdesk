@@ -57,6 +57,37 @@ class VulkanStreamTests(unittest.TestCase):
                 worker.close()
         self.assertTrue(proc.killed)
 
+    def test_prediction_reuse_budget_counts_unique_frames(self):
+        size = 1920 * 1080 * 3
+        with patch.object(stream, "system_resources", return_value=(12, 8192)):
+            aliases = stream._prediction_reuse([0] * 1000, 4, size)
+            self.assertEqual(len(aliases), 999 * 3)
+            self.assertEqual(set(aliases.values()), {2, 3, 4})
+            self.assertIsNone(stream._prediction_reuse(list(range(20)) * 2, 4, size))
+        for available in (None, 2048, 2561):
+            with patch.object(stream, "system_resources", return_value=(12, available)):
+                self.assertIsNone(stream._prediction_reuse([0, 1, 0], 2, size))
+
+    def test_loop_replays_only_exact_ordered_predictions_without_crossing_cut(self):
+        # AB BA AB B|A AB B at 4x. Worker returns distinguishable placeholders
+        # so dropping a frame, replaying a cut or reusing the mutable buffer fails.
+        frames = [bytes([i]) * 12 for i in range(1, 25)]
+        holds = cut_holds({5}, 6, 24)
+        with patch.object(stream, "system_resources", return_value=(12, 8192)):
+            replay = stream._prediction_reuse([0, 1, 0, None, 0, None], 4, 12)
+        self.assertEqual(replay, {10:2, 11:3, 12:4, 18:2, 19:3, 20:4})
+        reply = b''.join(frames) + struct.pack('<II', 0x52444631, 6)
+        proc = Process(struct.pack('<II', 0x52444630, 2) + reply * 2)
+        worker = stream.VulkanWorker('.')
+        self.addCleanup(worker.close)
+        with patch.object(stream.subprocess, 'Popen', return_value=proc):
+            for _ in range(2):
+                actual = list(map(bytes, worker._render(Path('m'), Path('test'), 2, 2, 6, 24, 0,
+                    '2:2:2', holds, lambda *_: None, lambda: False, lambda *_: None, threading.Event(), replay)))
+                self.assertEqual(actual, [frames[replay.get(i, i)-1] for i in range(1,25)])
+                flags = proc.stdin.getvalue()[-24:]
+                self.assertEqual({i for i, skip in enumerate(flags, 1) if skip}, set(holds) | set(replay))
+
     def test_missing_ack_invalidates_worker(self):
         proc = Process(struct.pack('<II', 0x52444630, 2) + bytes(56))
         worker = stream.VulkanWorker('.')

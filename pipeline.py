@@ -164,7 +164,7 @@ def probe(ffprobe: str, source: Path, cancelled=lambda: False) -> dict:
         raise ValueError("Choose a nonempty local video.")
     columns = ("stream=index,codec_type,codec_name,width,height,r_frame_rate,avg_frame_rate,"
                "time_base,start_time,nb_frames,duration,duration_ts,pix_fmt,sample_aspect_ratio,"
-               "color_transfer,field_order:stream_disposition=attached_pic:"
+               "color_range,color_space,color_primaries,color_transfer,field_order:stream_disposition=attached_pic:"
                "stream_side_data=rotation:format=duration,start_time")
     args = [str(ffprobe), "-hide_banner", "-v", "error", *_VIDEO_INPUT,
             "-max_pixels", str(_PIXELS), "-threads", "1", "-show_entries", columns, "-of", "json", str(src)]
@@ -247,6 +247,9 @@ def probe(ffprobe: str, source: Path, cancelled=lambda: False) -> dict:
         "width": width, "height": height, "fps": f"{rate.numerator}/{rate.denominator}",
         "duration": duration, "estimated_frames": max(1, round(duration * float(rate))),
         "video_index": int(video["index"]), "has_audio": audio is not None,
+        "pix_fmt": pix_fmt, "color_range": video.get("color_range"),
+        "color_space": video.get("color_space"), "color_primaries": video.get("color_primaries"),
+        "color_transfer": video.get("color_transfer"),
         "audio_index": int(audio["index"]) if audio else None,
         "audio_codec": (audio or {}).get("codec_name", ""), "audio_duration": _duration(audio or {}),
         "video_offset": video_start - origin, "audio_offset": audio_start - video_start,
@@ -371,6 +374,54 @@ def _count(folder, cancelled, *, sizes=False):
     return (count, bytes_used) if sizes else count
 
 
+_MATRICES = {"bt709", "bt470bg", "smpte170m", "smpte240m", "fcc", "bt2020nc"}
+_PRIMARIES = {"bt709", "bt470m", "bt470bg", "smpte170m", "smpte240m", "film",
+              "bt2020", "smpte428", "smpte431", "smpte432", "jedec-p22", "ebu3213"}
+_TRANSFERS = {"bt709", "bt470m", "bt470bg", "smpte170m", "smpte240m", "linear",
+              "log100", "log316", "iec61966-2-4", "bt1361e", "iec61966-2-1",
+              "bt2020-10", "bt2020-12", "smpte428"}
+
+
+def source_rgb(info):
+    """Normalize once at source resolution, before inference or preview resizing."""
+    if not info.get("pix_fmt", "").startswith(("yuv", "nv", "p0", "p2", "p4", "uyvy", "yuyv")):
+        return "format=rgb24"
+    matrix, levels = info.get("color_space"), info.get("color_range")
+    options = []
+    if matrix in _MATRICES:
+        options.append("in_color_matrix=" + matrix)
+    if levels in {"tv", "pc"}:
+        options.append("in_range=" + levels)
+    if not options:
+        return "format=rgb24"
+    return "scale=" + ":".join(options) + ":out_range=pc,format=rgb24"
+
+
+def _export_color(info, lossless):
+    # PNG and raw input can have different or absent tags. Both contain full
+    # range RGB. Label the actual encoded representation, preserving the
+    # original primaries and transfer without applying a second gamma curve.
+    if lossless:
+        matrix, levels = "gbr", "pc"
+        conversion = "format=rgb24"
+    else:
+        matrix = info.get("color_space")
+        if matrix not in _MATRICES:
+            matrix = "bt709" if max(info["width"], info["height"]) >= 1280 else "smpte170m"
+        levels = "pc" if info.get("color_range") == "pc" and info.get("color_space") != "gbr" else "tv"
+        conversion = (f"scale=in_range=pc:out_range={levels}:out_color_matrix={matrix},"
+                      "format=yuv420p")
+    tags = [f"range={levels}", f"colorspace={matrix}"]
+    flags = ["-color_range", levels, "-colorspace", "rgb" if lossless else matrix]
+    for field, option, allowed in (("color_transfer", "color_trc", _TRANSFERS),
+                                   ("color_primaries", "color_primaries", _PRIMARIES)):
+        value = info.get(field)
+        if value in allowed:
+            tags.append(f"{option}={value}")
+            flags.extend(["-" + option, value])
+    return conversion + ",setparams=" + ":".join(tags), flags
+
+
 def decode(ffmpeg: str, source: Path, frames_dir: Path, info: dict, quality: str, progress, cancelled) -> int:
     """Decode one-based RGB PNGs into the caller's empty, disposable directory."""
     _cancel(cancelled)
@@ -398,17 +449,20 @@ def decode(ffmpeg: str, source: Path, frames_dir: Path, info: dict, quality: str
     filters = ["setpts=PTS-STARTPTS"]
     if info.get("interlaced"):
         filters.append("bwdif=mode=send_frame:parity=auto:deint=all")
-    filters += [f"fps=fps={rate.numerator}/{rate.denominator}:start_time=0:round=near", "format=rgb24"]
+    filters += [f"fps=fps={rate.numerator}/{rate.denominator}:start_time=0:round=near", source_rgb(info)]
     workers = _workers(info)
     # Detect scene boundaries on the exact normalized RGB frames in this pass.
     # No lossy proxy, extra decode, or second full-frame read.
     if info.get("protect_cuts"):
         filters.extend(["scdet=threshold=15", "metadata=mode=print:key=lavfi.scd.time:file=cuts.txt"])
+    # PNG Up encodes differences between scanlines within the same frame.
+    # This reduces HD scratch writes while preserving every RGB byte.
+    predictor = "up" if info["width"] * info["height"] >= 1280 * 720 else "none"
     args = ["-filter_threads", str(workers["filters"]), *seek, *_VIDEO_INPUT, "-max_pixels", str(_PIXELS),
             "-threads", str(workers["decodeRead"]), "-i", str(src),
             "-map", f"0:{int(info['video_index'])}", "-an", "-sn", "-dn", "-map_metadata", "-1",
             "-vf", ",".join(filters), "-fps_mode", "passthrough", "-frames:v", str(limit if preview is not None else limit + 1),
-            "-c:v", "png", "-threads", str(workers["decodeWrite"]), "-pred", "none", "-compression_level", "1",
+            "-c:v", "png", "-threads", str(workers["decodeWrite"]), "-pred", predictor, "-compression_level", "1",
             "-start_number", "1", "-f", "image2", "%08d.png"]
     written = _run(ffmpeg, args, estimate, progress, cancelled, folder, "decoding the video")
     if info.get("protect_cuts"):
@@ -575,7 +629,8 @@ def encode(ffmpeg: str, source: Path, output_dir: Path, target: Path, info: dict
     lossless = quality == "lossless rgb"
     pixel_format = "rgb24" if lossless else "yuv420p"
     padding = "" if lossless else "pad=ceil(iw/2)*2:ceil(ih/2)*2:0:0,"
-    vf = f"{padding}setsar={sar.numerator}/{sar.denominator}:max=10000,format={pixel_format}"
+    color_filter, tags = _export_color(info, lossless)
+    vf = f"{padding}setsar={sar.numerator}/{sar.denominator}:max=10000,{color_filter}"
     command += ["-vf", vf, "-fps_mode", "passthrough"]
     encoders = [("libx264rgb" if lossless else "libx264",
                  ["-preset", preset, "-crf", crf, "-threads:v", str(workers["encodeWrite"])])]
@@ -587,7 +642,7 @@ def encode(ffmpeg: str, source: Path, output_dir: Path, target: Path, info: dict
         encoders.insert(0, ("h264_amf", ["-quality", "speed", "-rc", "cqp", "-qp_i", "19", "-qp_p", "21"]))
     # Align the MP4 movie edit-list clock with the exact video rate.
     timescale = str(rate.numerator * max(1, 1000 // rate.numerator))
-    tail = ["-pix_fmt", pixel_format,
+    tail = ["-pix_fmt", pixel_format, *tags,
             "-video_track_timescale", timescale, "-movie_timescale", timescale,
             "-movflags", "+faststart", "-t", f"{length:.9f}", "-f", "mp4"]
     with tempfile.TemporaryDirectory(prefix=".rift-", dir=target.parent) as tmp:

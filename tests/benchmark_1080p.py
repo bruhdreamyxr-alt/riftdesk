@@ -54,7 +54,18 @@ def main():
     cli.add_argument("video", type=Path)
     cli.add_argument("flowframes_cli", type=Path)
     cli.add_argument("--bin", type=Path, default=ROOT / "bin")
+    cli.add_argument("--factor", type=int, choices=(2, 4), action="append",
+                     help="Run only this multiplier. Default runs both.")
+    cli.add_argument("--pairs", type=int, default=3, help="Pairs per multiplier, alternating order")
+    cli.add_argument("--cold", action="store_true", help="Close the GPU worker between exports")
     args = cli.parse_args()
+    if args.pairs < 1:
+        cli.error("Provide at least one pair.")
+    args.bin = args.bin.resolve()
+    args.flowframes_cli = args.flowframes_cli.resolve()
+    worker = args.bin / "vulkan426/rift-vulkan.exe"
+    if not worker.is_file() or not args.flowframes_cli.is_file():
+        cli.error("Both the staged RiftDesk worker and the Flowframes renderer are required.")
     with tempfile.TemporaryDirectory() as tmp:
         hosts = {}
         try:
@@ -65,14 +76,21 @@ def main():
                     "--scratch", tmp, "--output", str(Path(tmp) / "exports")])
                 hosts[k] = desktop.App(opts)
                 hosts[k].native.disabled = k == "F"
-            for factor, order in [(2, "FRRFFR"), (4, "RFFRRF")]:
+                hosts[k].native.exe = worker
+            for factor in args.factor or (2, 4):
                 records = []
+                order = "".join("FR" if (i % 2 == 0) == (factor == 2) else "RF"
+                                for i in range(args.pairs))
                 for k in order:
+                    if args.cold:
+                        hosts[k].native.close()
                     row = render(hosts[k], k, factor, args.video)
                     print(json.dumps(row), flush=True)
+                    if row["warnings"] or (k == "R" and "interpolate_and_encode" not in row["stages"]):
+                        raise RuntimeError("Renderer fallback or warning. Exclude this trial.")
                     records.append(row)
-                if len({(r["rgb"], r["audio"]) for r in records}) != 1:
-                    raise RuntimeError("Decoded pixels or audio changed")
+                    if len({(r["frames"], r["rgb"], r["audio"]) for r in records}) != 1:
+                        raise RuntimeError("Frame count, decoded pixels or audio changed")
                 print({key: median(r["seconds"] for r in records if r["method"] == key)
                        for key in hosts})
         finally:

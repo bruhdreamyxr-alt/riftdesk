@@ -102,6 +102,77 @@ class InstalledUpdateTests(unittest.TestCase):
         self.assertEqual(self.exe.read_bytes(), self.contents)
         self.assertFalse(list(self.root.glob(".rift-update-*")))
 
+    @unittest.skipUnless(os.name == "nt", "Windows sharing modes")
+    def test_reader_lock_on_either_exe_retries_without_prompt(self):
+        for source in (False, True):
+            with self.subTest(source=source):
+                self.exe.write_bytes(b"current")
+                plan = self.stage()
+                with (plan.stage if source else self.exe).open("rb") as reader, \
+                        patch.object(updater.time, "sleep", side_effect=lambda _: reader.close()) as sleep, \
+                        patch.object(updater.subprocess, "run", return_value=SimpleNamespace(returncode=0)) as run:
+                    updater._replace(plan, lambda _: self.fail("Unnecessary lock prompt"))
+                sleep.assert_called_once()
+                run.assert_called_once()
+                self.assertEqual(self.exe.read_bytes(), self.contents)
+                self.assertFalse(list(self.root.glob(".rift-update-*")))
+
+    @unittest.skipUnless(os.name == "nt", "Windows sharing modes")
+    def test_persistent_lock_retry_or_cancel(self):
+        for retry in (False, True):
+            with self.subTest(retry=retry):
+                self.exe.write_bytes(b"current")
+                plan = self.stage()
+                with self.exe.open("rb") as reader, patch.object(updater, "LOCK_TIMEOUT", 0), \
+                        patch.object(updater.subprocess, "run", return_value=SimpleNamespace(returncode=0)) as run:
+                    def prompt(target):
+                        self.assertEqual(target, self.exe)
+                        self.assertEqual(target.read_bytes(), b"current")
+                        reader.close()
+                        return retry
+                    updater._replace(plan, prompt)
+                self.assertEqual(run.call_count, int(retry))
+                self.assertEqual(self.exe.read_bytes(), self.contents if retry else b"current")
+                self.assertFalse(list(self.root.glob(".rift-update-*")))
+
+    @unittest.skipUnless(os.name == "nt", "Windows sharing modes")
+    def test_retry_rejects_staged_file_changed_during_lock(self):
+        plan = self.stage()
+        with self.exe.open("rb") as reader, patch.object(updater, "LOCK_TIMEOUT", 0), \
+                patch.object(updater.subprocess, "run") as run:
+            def prompt(target):
+                reader.close()
+                plan.stage.write_bytes(b"X" * len(self.contents))
+                return True
+            with self.assertRaisesRegex(ValueError, "SHA-256"):
+                updater._replace(plan, prompt)
+        run.assert_not_called()
+        self.assertEqual(self.exe.read_bytes(), b"current")
+
+    def test_unrelated_io_errors_are_not_retried(self):
+        plan = self.stage()
+        with patch.object(updater.os, "replace", side_effect=OSError("disk error")) as swap, \
+                self.assertRaisesRegex(OSError, "disk error"):
+            updater._replace(plan, lambda _: self.fail("Unnecessary lock prompt"))
+        swap.assert_called_once()
+        self.assertEqual(self.exe.read_bytes(), b"current")
+        self.assertFalse(plan.stage.with_suffix(".backup").exists())
+
+    @unittest.skipUnless(os.name == "nt", "Windows sharing modes")
+    def test_rollback_waits_for_locked_new_exe(self):
+        plan = self.stage()
+        def fail_start(*args, **kwargs):
+            self.reader = self.enterContext(self.exe.open("rb"))
+            return SimpleNamespace(returncode=1)
+        with patch.object(updater.subprocess, "run", side_effect=fail_start), \
+                patch.object(updater.time, "sleep", side_effect=lambda _: self.reader.close()) as sleep, \
+                patch.object(updater.subprocess, "Popen") as restart, self.assertRaisesRegex(RuntimeError, "restored"):
+            updater._replace(plan)
+        sleep.assert_called_once()
+        restart.assert_called_once()
+        self.assertEqual(self.exe.read_bytes(), b"current")
+        self.assertFalse(list(self.root.glob(".rift-update-*")))
+
     def test_failed_launch_rolls_back(self):
         with patch.object(updater.subprocess, "run", return_value=SimpleNamespace(returncode=1)), \
                 patch.object(updater.subprocess, "Popen") as restart, self.assertRaisesRegex(RuntimeError, "restored"):

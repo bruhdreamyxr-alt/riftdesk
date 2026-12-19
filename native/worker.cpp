@@ -219,6 +219,12 @@ int wmain(int argc,wchar_t** argv) {
         auto& info=get_gpu_info(gpu);
         uint32_t queues=info.compute_queue_count();
         require(queues && info.support_fp16_storage() && info.support_int8_storage());
+        // RefineInput binds seven input buffers and one output. Let the host
+        // fall back to the classic renderer on devices below these limits.
+        VkPhysicalDeviceProperties props{};
+        vkGetPhysicalDeviceProperties(info.physical_device(),&props);
+        require(props.limits.maxPerStageDescriptorStorageBuffers>=8 &&
+                props.limits.maxDescriptorSetStorageBuffers>=8);
         RIFE net(gpu,false,false,false,1,false,true,64);
         require(net.load(argv[1])==0 && net.flownet.opt.use_fp16_storage && net.flownet.opt.use_int8_storage);
         uint32_t hello[2]={0x52444630u,queues};

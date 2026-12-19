@@ -81,6 +81,60 @@ class Pipeline(unittest.TestCase):
         self.assertAlmostEqual(result["duration"], 1.001, places=5)
         self.assertEqual(self.audio_hash(self.src), self.audio_hash(self.target))
 
+    def check_color(self, matrix, levels, primaries, transfer):
+        tags = (f"setparams=range={levels}:colorspace={matrix}:"
+                f"color_primaries={primaries}:color_trc={transfer}")
+        self.make(rate="12", length="0.5", audio=None,
+                  video_extra=("-vf", tags, "-crf", "0", "-color_range", levels,
+                               "-colorspace", matrix, "-color_primaries", primaries, "-color_trc", transfer))
+        self.assertEqual((self.info["color_range"], self.info["color_space"]), (levels, matrix))
+        self.assertEqual((self.info["color_primaries"], self.info["color_transfer"]), (primaries, transfer))
+        self.prepare()
+
+        def rgb(path, vf):
+            return subprocess.check_output([FFMPEG, "-v", "error", "-i", path, "-vf", vf,
+                "-fps_mode", "passthrough", "-pix_fmt", "rgb24", "-f", "rawvideo", "-"], timeout=20)
+
+        original = rgb(self.src, "format=rgb24")
+        exact = self.export(quality="lossless rgb")
+        self.assertEqual((exact["color_range"], exact["color_space"]), ("pc", "gbr"))
+        self.assertEqual((exact["color_primaries"], exact["color_transfer"]), (primaries, transfer))
+        self.assertEqual(hashlib.sha256(original).digest(),
+                         hashlib.sha256(rgb(self.target, "select='not(mod(n,2))'")).digest())
+        self.target = self.root / "compressed.mp4"
+        compressed = self.export(quality="high")
+        self.assertEqual((compressed["color_range"], compressed["color_space"]), (levels, matrix))
+        self.assertEqual((compressed["color_primaries"], compressed["color_transfer"]), (primaries, transfer))
+
+    def test_limited_709_color_roundtrip(self):
+        self.check_color("bt709", "tv", "bt709", "bt709")
+
+    def test_full_601_color_roundtrip(self):
+        self.check_color("smpte170m", "pc", "smpte170m", "smpte170m")
+
+    def test_hd_png_predictor_preserves_rgb_and_scene_map(self):
+        self.make(rate="24", length="0.167", audio=None,
+                  video_extra=("-vf", "scale=1920:1080:flags=neighbor"))
+        self.info["protect_cuts"] = True
+        run = p._run
+
+        def baseline(ffmpeg, args, *rest):
+            index = args.index("-pred") + 1
+            self.assertEqual(args[index], "up")
+            args[index] = "none"
+            return run(ffmpeg, args, *rest)
+
+        def decode(folder):
+            info = dict(self.info)
+            count = p.decode(FFMPEG, self.src, folder, info, "lossless rgb", quiet, active)
+            hashes = subprocess.check_output([FFMPEG, "-v", "error", "-start_number", "1",
+                "-i", "%08d.png", "-pix_fmt", "rgb24", "-f", "framehash", "-"], cwd=folder, timeout=20)
+            return count, info["cuts"], hashes
+
+        with patch.object(p, "_run", baseline):
+            reference = decode(self.decoded)
+        self.assertEqual(decode(self.rendered), reference)
+
     def test_long_audio_trimmed(self):
         self.make(rate="20", length="1", audio="2.5")
         self.assertEqual(self.prepare(3), 20)
