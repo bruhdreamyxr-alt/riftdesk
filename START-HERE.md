@@ -1,14 +1,22 @@
 # RiftDesk Desktop · Windows
 
+Already installed? Open **Setup → Check for updates**. To apply the color fix to an older export, open the original source video and render it again with **Match source**.
+
 1. Download [RiftDesk.exe](https://github.com/bruhdreamyxr-alt/riftdesk/releases/latest/download/RiftDesk.exe) for Windows x64. Double-click the EXE. Choose **Install RiftDesk** to install under %LOCALAPPDATA%/Programs/RiftDesk and add it to Start and Installed apps. Choose **Run portable** to run without installation, or pass `--portable` to skip the prompt. First launch verifies and prepares a local app cache under %LOCALAPPDATA%/RiftDesk/Builds. Allow 1.5 GB for the cache plus space for videos.
-2. The EXE includes Python, Tcl/Tk, FFmpeg, ffprobe, nine RIFE Vulkan models from 4.22 through 4.26, VapourSynth with IMWRI and RIFE, DAIN, and the Practical-RIFE 4.26 checkpoint. Use Vulkan with a compatible AMD, Intel or NVIDIA GPU and driver. The optional NVIDIA PyTorch and TensorRT backends require the [optional CUDA runtime](CUDA-SETUP.md).
-3. Choose **Try sample** or drop a video into **Source**. **Add videos** and **Ctrl+O** also open the file picker. Start with **RIFE 4.26 Vulkan**, **2×**, **Auto GPU**, and **Match source**. Choose **Fast** for a smaller, more widely compatible file. The demo should export at **24 fps**.
+2. The EXE includes Python, Tcl/Tk, FFmpeg, ffprobe, seven RIFE Vulkan models from 4.23 through 4.26, VapourSynth with IMWRI and RIFE, DAIN, and the Practical-RIFE 4.26 checkpoint. Use Vulkan with a compatible AMD, Intel or NVIDIA GPU and driver. The optional NVIDIA PyTorch and TensorRT backends require the [optional CUDA runtime](CUDA-SETUP.md).
+3. Choose **Try sample** or drop a video into **Source**. **Add videos** and **Ctrl+O** also open the file picker. Start with **RIFE 4.26 Vulkan**, **2×**, **Auto GPU**, and **Match source**. Choose **Compatible MP4** for everyday playback. The demo should export at **24 fps**.
 
 ### Matching source colors
 
-**Match source** is the default. It supports common 8-bit and 10-bit planar SDR YUV sources with 4:2:0, 4:2:2 or 4:4:4 chroma sampling. At matching timestamps, the encoder takes the original normalized video planes directly from the source. At 2×, these are the first, third, fifth and subsequent odd-numbered frames. Custom rates can have fewer exact matches. The additional source decode runs alongside encoding.
+**Match source** is the default. For uncompressed Windows 24-bit RGB AVI footage without color profile tags, it writes another RGB AVI. This avoids a brightness and saturation shift when After Effects imports full-range RGB through its H.264 decoder. Use the original clip as input. At 1080p and 48 fps, uncompressed video needs about 18 GB per minute.
 
-The interpolator still works in 8-bit RGB. RiftDesk converts generated frames back to the source format and range, preserves supported color metadata and uses lossless H.264 encoding. When the source matrix is missing, internal conversions assume BT.709 for HD and SMPTE 170M for SD. The output keeps the matrix unspecified so the same editor can interpret both files alike. RGB and unsupported formats fall back to Lossless RGB. HDR is unsupported.
+**Compatible MP4** uses conventional 8-bit H.264 High 4:2:0 with limited video range and AAC audio. Choose it if a player rejects High 4:4:4 or if you need a smaller file. Compression and reduced color resolution can change individual pixels.
+
+**RGB AVI** forces uncompressed 8-bit RGB with PCM audio for editing. It cannot preserve the original YUV planes, embedded color profiles, extra bit depth or alpha.
+
+For YUV input, **Match source** supports common 8-bit and 10-bit planar SDR YUV sources with 4:2:0, 4:2:2 or 4:4:4 chroma sampling. At matching timestamps, the encoder takes the original normalized video planes directly from the source. At 2×, these are the first, third, fifth and subsequent odd-numbered frames. Custom rates can have fewer exact matches. The additional source decode runs alongside encoding.
+
+The interpolator still works in 8-bit RGB. RiftDesk converts generated frames back to the source format and range, preserves supported color metadata and uses lossless H.264 encoding. When the source matrix is missing, internal conversions assume BT.709 for HD and SMPTE 170M for SD. The output keeps the matrix unspecified so the same editor can interpret both files alike. Other RGB and unsupported formats fall back to Lossless RGB. HDR is unsupported.
 
 Lossless files can be large, and some players cannot decode all H.264 profiles. Fast, Balanced and High use lossy 4:2:0 encoding. Compare the same original frame in the same viewer. Edited color overrides, incorrectly tagged sources and player settings can still affect the appearance. Re-export older files from their originals to apply these changes.
 
@@ -26,9 +34,12 @@ Start a source build with `py -B desktop.py`. These manual dependencies are for 
 
 ## Rendering options
 
+- **Live preview** shows a sample of the frames being processed after you choose **Start render**. Minimize the window to pause the preview while rendering continues.
+- **Adaptive anti-warp** works with standard RIFE 4.26 Vulkan at 2×. It uses matching detail in the original frames to correct some rigid motion and stationary background edges. It can still miss bent limbs and overlapping objects. Compare a short preview with the option on and off.
+
 - **Frame rate** offers multipliers and an **FPS** option. With any RIFE NCNN / Vulkan model, select FPS and type a rate such as 59.94, 60, 120 or 144. Enter up to three decimal places. The target must exceed every input rate and stay within 16× and 480 FPS. The engine renders the nearest whole frame count for the original duration. Custom rates can change the duration by up to half an output frame. Other backends retain the multiplier choices.
 - **Preview 3 s** works with one selected clip while the queue is idle. Choose a start point, then **Render preview**. The full-resolution result and source play silently side by side, scaled to fit the window. Pause and use the arrow keys to inspect individual frames. Close the viewer to remove the temporary files. Previewing does not add a job to the export queue.
-- **Protect scene cuts** is on by default. RiftDesk detects abrupt changes during decoding and holds the previous image up to the next shot. Check flashes and rapid edits in Preview. Turn protection off in Settings if a transition is misclassified.
+- **Protect scene cuts** is on by default. RiftDesk detects abrupt changes during decoding and holds the previous image up to the next shot. Check flashes and rapid edits in Preview. Turn protection off in the render panel if a transition is misclassified.
 - **Lossless RGB** uses libx264rgb at CRF 0 with the ultrafast preset. It retains the exact rendered 8-bit RGB pixels, including odd dimensions. Files can be much larger and some devices cannot play RGB H.264. Use Fast, Balanced or High for conventional 4:2:0 MP4. Input conversion, generated motion, and audio conversion remain separate from lossless video encoding.
 - RIFE NCNN / Vulkan uses exact image matches for stills. At 2×, 4×, 8× and 16× it also reuses repeated frame pairs when this can remove at least 5% of input frames. The renderer keeps every output slot. Inference runs at the original resolution. On systems with enough memory and CPU workers, FFmpeg starts encoding while the GPU is working. Publication waits for final validation. During overlapping work, the encoder timer measures the time left after interpolation.
 - **Play latest** opens the most recent completed export when no queue row is selected.
@@ -37,14 +48,14 @@ Start a source build with `py -B desktop.py`. These manual dependencies are for 
 
 Choose an **AI model**, **Frame rate** and **Export quality** in the right panel. The folder button lets you change where exports go. Choose **Start render** or press **Ctrl+Enter**. The live monitor appears above the queue while work is running. A single clip stays loaded so you can change its settings and export again. Choose **Change videos** to replace it or **Remove** to clear the selection.
 
-**Settings** also gives you GPU selection, audio and scene-cut controls at every window size. **Setup** lists local models, optional tools and app updates.
+**Settings** shows the GPU selection and full output path. **Keep audio** and **Protect scene cuts** are in the render panel. **Setup** lists local models, optional tools and app updates.
 
 - **Cancel active** (or **Esc**) stops the current render without selecting a queue row. Use the queue controls to cancel a selected item or cancel the whole queue.
 - Choose a clip, then select a multiplier to see the output FPS. The arrow beside **FPS** opens the full list of multipliers, including **2×, 3×, 4×, 5×, 6×, 8×, 10×, 12×, 16×**. The preview rounds to three decimals; **Rate details** shows exact fractions. **Processing FPS** measures the interpolation stage, including original frames that pass through.
 - RIFE normally synthesizes frames on the GPU. FFmpeg uses CPU threads for video and image preparation. The thread budgets adapt to frame size and available RAM; this avoids excess buffering when memory is tight rather than trying to fill RAM. The desktop meter reports whole-system CPU and RAM usage, not GPU use or app-only memory.
-- **Fast** tries AMD AMF hardware encoding on Windows and falls back to software H.264 when needed. Above 120 FPS, Fast also uses software H.264. The other presets use software H.264. Lossless RGB needs FFmpeg with libx264rgb enabled. Export encoding is separate from AI interpolation.
+- **Fast** tries AMD AMF hardware encoding on Windows and falls back to software H.264 when needed. Above 120 FPS, Fast also uses software H.264. The other MP4 presets use software H.264. Lossless RGB needs FFmpeg with libx264rgb enabled. Export encoding is separate from AI interpolation.
 - Default exports: `%USERPROFILE%\Downloads\RiftDesk`. Pick another destination in the app. For a different temporary drive: `RiftDesk.exe --scratch "D:\RiftTemp" --output "D:\RiftExports"`.
-- Start with a short clip. Scratch PNGs can use much more space than the MP4. Inputs up to 2 GiB, output up to 60,000 frames or 480 FPS. Higher multipliers take longer and use more temporary space, but they do not slow the clip. Very high output rates may not play smoothly in every player. Variable rates are normalized to constant FPS. Use SDR; output is 8-bit without transparency. The first audio track can be kept; subtitles are not copied.
+- Start with a short clip. Scratch PNGs can use much more space than the MP4. Inputs up to 2 GiB, output up to 60,000 frames or 480 FPS. Higher multipliers take longer and use more temporary space, but they do not slow the clip. Very high output rates may not play smoothly in every player. Variable rates are normalized to constant FPS. Use SDR footage. Interpolation uses 8-bit RGB without transparency. The first audio track can be kept; subtitles are not copied.
 
 ## Updating
 

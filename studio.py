@@ -22,10 +22,6 @@ SMALL, STRONG, TITLE = ("Segoe UI", -13), ("Segoe UI Semibold", -14), ("Segoe UI
 
 def _image(root, w, h, sample):
     """Encode tiny procedural UI sprites with a one-pixel alpha edge."""
-
-    def chunk(tag, data):
-        return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", zlib.crc32(tag + data))
-
     rows = bytearray()
     for y in range(h):
         rows.append(0)
@@ -33,6 +29,13 @@ def _image(root, w, h, sample):
             color, alpha = sample(x + 0.5, y + 0.5)
             rows.extend(bytes.fromhex(color[1:]))
             rows.append(min(255, max(0, round(255 * alpha))))
+    return _photo(root, w, h, rows)
+
+
+def _photo(root, w, h, rows):
+    def chunk(tag, data):
+        return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", zlib.crc32(tag + data))
+
     header = struct.pack(">2I5B", w, h, 8, 6, 0, 0, 0)
     png = (
         b"\x89PNG\r\n\x1a\n"
@@ -43,26 +46,41 @@ def _image(root, w, h, sample):
     return tk.PhotoImage(master=root, data=png, format="png")
 
 
-def _surface(root, bg, border, base):
-    colors = [bytes.fromhex(x[1:]) for x in (base, border)]
+def _blend(start, end, amount):
+    if amount <= 0 or start == end:
+        return start
+    if amount >= 1:
+        return end
+    channels = zip(bytes.fromhex(start[1:]), bytes.fromhex(end[1:]))
+    return "#" + bytes(round(a + (b - a) * amount) for a, b in channels).hex()
 
-    def blend(opacity):
-        return "#" + bytes(round(a * (1 - opacity) + b * opacity) for a, b in zip(*colors)).hex()
 
-    def sample(x, y):
-        radius = math.hypot(max(0, abs(x - 20) - 14), max(0, abs(y - 12) - 6))
-        if radius > 5.5:
-            return blend(max(0, 6.5 - radius)), 1
-        return (border if radius > 5 else bg), 1
+def _surface(root, bg, border, base, radius):
+    """Build mirrored rows. A wide centre avoids thousands of tiny blits in Tk."""
+    side = radius + 1
+    middle = 128 if radius >= 14 else 24
+    size = 2 * side + middle
 
-    return _image(root, 40, 24, sample)
+    def corner(x, y):
+        coverage = radius + 0.5 - math.hypot(max(0, radius - x - 0.5), max(0, radius - y - 0.5))
+        if coverage < 1:
+            color = _blend(base, border, coverage)
+        else:
+            color = _blend(border, bg, coverage - 1)
+        return bytes.fromhex(color[1:]) + b"\xff"
+
+    rows = []
+    for y in range(side):
+        pixels = [corner(x, y) for x in range(side)]
+        rows.append(b"\0" + b"".join(pixels) + pixels[-1] * middle + b"".join(reversed(pixels)))
+    return _photo(root, size, size, b"".join(rows) + rows[-1] * middle + b"".join(reversed(rows)))
 
 
 def _toggle(root, on):
     def sample(x, y):
-        if math.hypot(x - (23 if on else 9), y - 9) <= 6:
-            return (INK if on else TEXT), 1
-        return (ACCENT if on else "#505664"), 9.5 - math.hypot(max(0, abs(x - 16) - 7), y - 9)
+        dot = 6.5 - math.hypot(x - (23 if on else 9), y - 9)
+        color = _blend(ACCENT if on else "#505664", INK if on else TEXT, dot)
+        return color, 9.5 - math.hypot(max(0, abs(x - 16) - 7), y - 9)
 
     return _image(root, 32, 18, sample)
 
@@ -142,20 +160,33 @@ def install_theme(root):
     images = root.studio_tiles = []
 
     @lru_cache(maxsize=None)
-    def tile(base, color, edge=None):
-        images.append(_surface(root, color, edge or color, base))
+    def tile(base, color, edge=None, radius=9):
+        images.append(_surface(root, color, edge or color, base, radius))
         return images[-1]
 
-    def surface(name, bg, hover, edge=None, disabled=CARD, selected=None):
+    def surface(name, bg, hover, edge=None, disabled=CARD, selected=None, base=PANEL):
         if name in s.element_names():
             return
-        base = CARD if selected else bg if bg in (BG, STAGE) else PANEL
         choices = [("disabled", tile(base, disabled)), ("focus", tile(base, bg, FOCUS))]
         if selected:
             choices.insert(1, ("selected", "focus", tile(base, selected, FOCUS)))
             choices.insert(2, ("selected", tile(base, selected)))
         choices.extend([("pressed", tile(base, hover)), ("active", tile(base, hover))])
-        s.element_create(name, "image", tile(base, bg, edge), *choices, border=7, padding=0, sticky="nsew")
+        s.element_create(name, "image", tile(base, bg, edge), *choices, border=10, padding=0,
+                         width=1, height=1, sticky="nsew")
+
+    # Tk stretches the centre and edges natively, so resizing has no Python drawing work.
+    for style, base, bg, edge, radius in (
+        ("Panel.TFrame", BG, PANEL, BORDER, 14),
+        ("Stage.TFrame", BG, STAGE, BORDER, 14),
+        ("Segments.TFrame", PANEL, CARD, CARD, 10),
+    ):
+        element = "Studio" + style + ".surface"
+        if element not in s.element_names():
+            s.element_create(element, "image", tile(base, bg, edge, radius), border=radius + 1,
+                             width=1, height=1, padding=0, sticky="nsew")
+        s.layout(style, [(element, {"sticky": "nsew"})])
+        s.configure(style, background=bg)
 
     for variant, bg, over, fg, edge, padding, disabled in (
         ("", CARD, "#333842", TEXT, CONTROL_EDGE, (13, 8), CARD),
@@ -164,13 +195,14 @@ def install_theme(root):
         ("Stop.", "#362328", "#543036", BAD, None, (10, 6), CARD),
         ("Soft.", CARD, "#343842", TEXT, None, (11, 6), PANEL),
         ("Quiet.", PANEL, "#292c34", MUTED, None, (8, 5), PANEL),
-        ("Header.", BG, CARD, TEXT, None, (10, 7), BG),
+        ("Header.", PANEL, "#2b3039", TEXT, BORDER, (12, 7), BG),
         ("Stage.", STAGE, "#272c2d", TEXT, None, (10, 6), STAGE),
         ("Mini.", CARD, "#353a43", TEXT, None, (8, 5), CARD),
     ):
         style = variant + "TButton"
         element = "Studio" + style + ".surface"
-        surface(element, bg, over, edge, disabled)
+        base = {"Header.": BG, "Stage.": STAGE}.get(variant, PANEL)
+        surface(element, bg, over, edge, disabled, base=base)
         s.layout(
             style,
             [
@@ -206,7 +238,7 @@ def install_theme(root):
                 ("active", INK if bg == ACCENT else BAD if fg == BAD else TEXT),
             ],
         )
-    surface("Studio.segment", CARD, "#343a43", selected="#394c2a")
+    surface("Studio.segment", CARD, "#343a43", selected="#394c2a", base=CARD)
     s.layout(
         "Segment.TRadiobutton",
         [
@@ -248,19 +280,34 @@ def install_theme(root):
         ],
     )
     s.configure("Switch.TCheckbutton", padding=(0, 3), font=FONT, background=PANEL, foreground=TEXT)
+    s.configure("Motion.Switch.TCheckbutton", padding=(0, 1), font=SMALL)
+    s.map("Motion.Switch.TCheckbutton", foreground=[("disabled", MUTED)])
     s.configure("TCheckbutton", background=PANEL, foreground=TEXT, indicatorcolor=BG, focuscolor=FOCUS)
     s.map("TCheckbutton", background=[("active", PANEL)], indicatorcolor=[("selected", ACCENT)])
+    if "Studio.field" not in s.element_names():
+        s.element_create(
+            "Studio.field", "image", tile(PANEL, CARD, CONTROL_EDGE),
+            ("focus", tile(PANEL, CARD, FOCUS)), ("active", tile(PANEL, CARD, "#606979")),
+            border=10, width=1, height=1, padding=1, sticky="nsew",
+        )
+        s.element_create(
+            "Studio.downarrow", "image", root.studio_icons("down", MUTED, 15),
+            ("active", root.studio_icons("down", ACCENT, 15)), sticky="",
+        )
+    s.layout("TCombobox", [
+        ("Studio.field", {"sticky": "nsew", "children": [
+            ("Combobox.padding", {"sticky": "nsew", "children": [
+                ("Studio.downarrow", {"side": "right", "sticky": ""}),
+                ("Combobox.textarea", {"sticky": "nsew"}),
+            ]}),
+        ]}),
+    ])
     s.configure(
         "TCombobox",
         fieldbackground=CARD,
         background=CARD,
         foreground=TEXT,
-        arrowsize=13,
-        arrowcolor=MUTED,
-        bordercolor=CONTROL_EDGE,
-        darkcolor=CARD,
-        lightcolor=CARD,
-        padding=(9, 7),
+        padding=(10, 8, 8, 8),
     )
     s.map(
         "TCombobox",
@@ -269,13 +316,11 @@ def install_theme(root):
         foreground=[("readonly", TEXT)],
         selectbackground=[("readonly", CARD)],
         selectforeground=[("readonly", TEXT)],
-        bordercolor=[("focus", FOCUS), ("active", "#606979")],
-        arrowcolor=[("active", ACCENT)],
     )
-    s.configure("Small.TCombobox", padding=(6, 4))
+    s.configure("Small.TCombobox", padding=(7, 5, 6, 5))
     s.layout(
         "More.TCombobox",
-        [("Combobox.field", {"sticky": "nswe", "children": [("Combobox.downarrow", {"sticky": "nswe"})]})],
+        [("Studio.downarrow", {"sticky": ""})],
     )
     s.configure("More.TCombobox", arrowsize=11, padding=0, bordercolor=CARD, postoffset=(-90, 0, 90, 0))
     s.map(
@@ -435,7 +480,8 @@ class Studio:
             text=text,
             font=font,
             fg=tone,
-            bg=parent.cget("bg"),
+            bg=(ttk.Style(parent).lookup(parent.cget("style"), "background")
+                if isinstance(parent, ttk.Frame) else parent.cget("bg")),
             anchor="w",
             padx=0,
             pady=0,
@@ -443,7 +489,9 @@ class Studio:
         )
 
     def box(self, parent, bg=PANEL):
-        return tk.Frame(parent, bg=bg, highlightbackground=BORDER, highlightthickness=1)
+        if bg == STAGE:
+            return ttk.Frame(parent, style="Stage.TFrame", padding=(1, 1, 1, 14))
+        return ttk.Frame(parent, style="Panel.TFrame", padding=1)
 
     def action(self, parent, text, command, primary=False):
         return ttk.Button(
@@ -474,6 +522,7 @@ class Studio:
         install_theme(root)
         self.icon = root.studio_icons
         self.poster = self.poster_view = None
+        self.live_items = self.displayed_live_image = None
         self.stage_redraw = None
         self.drop_enabled = False
         self.compact = None
@@ -491,8 +540,10 @@ class Studio:
         self.label(head, "RiftDesk", ("Segoe UI Semibold", -24)).pack(side="left", padx=(4, 12))
         self.tagline = self.label(head, "Frame interpolation", SMALL, MUTED)
         self.tagline.pack(side="left", pady=(5, 0))
-        self.button(head, "Setup", self.setup, "setup", "Header").pack(side="right")
-        self.button(head, "Settings", self.advanced, "sliders", "Header").pack(side="right", padx=3)
+        self.setup_button = self.button(head, "Setup", self.setup, "setup", "Header")
+        self.setup_button.pack(side="right")
+        self.settings_button = self.button(head, "Settings", self.advanced, "sliders", "Header")
+        self.settings_button.pack(side="right", padx=3)
         _rule(head).pack(side="right", fill="y", pady=21, padx=(16, 10))
         self.ready_label = self.label(head, "", SMALL, GOOD)
         self.ready_label.pack(side="right")
@@ -563,7 +614,7 @@ class Studio:
         self.viewport.bind("<Configure>", self.schedule_redraw)
         self.viewport.bind("<Button-1>", lambda e: self.pick_clips() if not self.selected else None)
         self.pick = self.button(shell, "Add videos", self.pick_clips, "add", "Accent")
-        self.transport = tk.Frame(shell, bg=PANEL, height=48)
+        self.transport = tk.Frame(shell, bg=STAGE, height=40)
         self.transport.grid_propagate(False)
         self.transport.pack_propagate(False)
         self.compare = self.button(self.transport, "Preview 3 s", self.open_comparison, "play", "Soft")
@@ -578,9 +629,20 @@ class Studio:
         inner.grid(row=0, column=0, sticky="nsew", padx=20, pady=18)
         inner.columnconfigure(0, weight=1)
         self.section(inner, "Render settings", "sliders").grid(row=0, column=0, sticky="w")
-        self.device_link = self.button(inner, "GPU  Auto", self.advanced, style="Quiet")
-        self.device_link.grid(row=0, column=0, sticky="e")
-        self.label(inner, "AI model", STRONG).grid(row=1, column=0, sticky="sw")
+        self.device_label = self.label(inner, "", SMALL, MUTED)
+        self.device_label.grid(row=0, column=0, sticky="e")
+        model_row = tk.Frame(inner, bg=PANEL)
+        model_row.grid(row=1, column=0, sticky="sew")
+        self.label(model_row, "AI model", STRONG).pack(side="left")
+        self.anti_warp = tk.BooleanVar(inner, True)
+        # Keep the user's preference when a different model or rate temporarily
+        # disables the feature, but always draw the inactive switch as off.
+        self.anti_warp_off = tk.BooleanVar(inner, False)
+        self.anti_warp_toggle = ttk.Checkbutton(
+            model_row, variable=self.anti_warp, style="Motion.Switch.TCheckbutton"
+        )
+        self.anti_warp_toggle.pack(side="right")
+        self.set_anti_warp_available(False)
         self.inline_model = ttk.Combobox(
             inner, textvariable=self.model, width=1, height=14, state="readonly", font=FONT
         )
@@ -589,7 +651,7 @@ class Studio:
         self.label(inner, "Frame rate", STRONG).grid(row=3, column=0, sticky="sw", pady=(0, 4))
         self.rate_details_button = self.button(inner, "Rate details", self.preview_details, style="Quiet")
         self.rate_details_button.grid(row=3, column=0, sticky="se")
-        self.segments = segments = tk.Frame(inner, bg=CARD)
+        self.segments = segments = ttk.Frame(inner, style="Segments.TFrame", padding=(1, 0))
         segments.grid(row=4, column=0, sticky="ew", pady=(3, 0))
         self.rate_buttons = []
         for n in range(5):
@@ -631,14 +693,15 @@ class Studio:
         )
         self.rule = _rule(inner)
         self.rule.grid(row=6, column=0, sticky="ew")
-        self.label(inner, "Export quality", STRONG).grid(row=7, column=0, sticky="sw")
-        self.label(inner, "MP4", SMALL, MUTED).grid(row=7, column=0, sticky="se")
+        self.label(inner, "Export format", STRONG).grid(row=7, column=0, sticky="sw")
+        self.export_format = self.label(inner, "Auto", SMALL, MUTED)
+        self.export_format.grid(row=7, column=0, sticky="se")
         quality = ttk.Combobox(
             inner,
             textvariable=self.preset,
             width=2,
             font=FONT,
-            values=("Match source", "Fast", "Balanced", "High", "Lossless RGB"),
+            values=("Match source", "Compatible MP4", "RGB AVI", "Fast", "Balanced", "High", "Lossless RGB"),
             state="readonly",
         )
         quality.grid(row=8, column=0, sticky="ew", pady=(6, 0))
@@ -650,22 +713,27 @@ class Studio:
                 self.toggles, text=caption, variable=var, style="Switch.TCheckbutton", cursor="hand2"
             ).pack(fill="x", pady=3)
         self.label(inner, "Output folder", STRONG).grid(row=10, column=0, sticky="sw")
-        self.edit_dest = self.button(inner, "Change", self.pick_output, style="Quiet")
-        self.edit_dest.grid(row=10, column=0, sticky="se")
         folder = tk.Frame(inner, bg=PANEL)
         folder.grid(row=11, column=0, sticky="ew", pady=(6, 0))
         folder.columnconfigure(0, weight=1)
         self.dest = self.button(folder, "", self.pick_output, style="Soft", width=1)
         self.dest.configure(image=self.icon("folder", MUTED, 17), compound="left")
         self.dest.grid(row=0, column=0, sticky="ew")
-        self.button(folder, "Open", self.open_output, style="Soft").grid(
-            row=0, column=1, sticky="ns", padx=(6, 0)
-        )
+        self.open_folder = self.button(folder, "Open", self.open_output, style="Soft")
+        self.open_folder.grid(row=0, column=1, sticky="ns", padx=(6, 0))
         self.go = self.button(inner, "Start render", self.submit, style="Accent", takefocus=True)
         self.go.grid(row=13, column=0, sticky="ew", ipady=2)
         self.rate_note = self.label(inner, "", ("Segoe UI", -12), MUTED, justify="left", wraplength=296)
         self.rate_note.grid(row=12, column=0, sticky="sw", pady=(5, 9))
         inner.bind("<Configure>", lambda e: self.rate_note.configure(wraplength=max(100, e.width - 2)))
+
+    def set_anti_warp_available(self, available):
+        self.anti_warp_toggle.configure(
+            text="Adaptive anti-warp  " if available else "Anti-warp · 4.26 Vulkan 2×  ",
+            variable=self.anti_warp if available else self.anti_warp_off,
+            state="normal" if available else "disabled",
+            cursor="hand2" if available else "",
+        )
 
     def rate_controls(self, factors):
         selected = self.factor.get()
@@ -822,17 +890,15 @@ class Studio:
             for toggle, side in zip(self.toggles.winfo_children(), ("left", "right")):
                 toggle.pack_configure(side=side if tight else "top", fill="none" if tight else "x",
                                       ipadx=2 if tight else 0, pady=0 if tight else 3)
-            if tight:
-                self.edit_dest.grid_remove()
-            else:
-                self.edit_dest.grid()
         self.queue_title.configure(text="  Queue" if narrow else "  Render queue")
         self.queue_height = 124 if tight else min(255, round(h * 0.235))
         if self.queue_collapsed is None:
             self.queue_layout(True)
         elif not self.queue_collapsed:
             self.queue_panel.configure(height=self.queue_height)
-        self.queue_panel.grid_configure(pady=(8 if tight else 12, 0))
+        self.queue_margin = (8 if tight else 12, 0)
+        if self.queue_panel.winfo_manager():
+            self.queue_panel.grid_configure(pady=self.queue_margin)
         self.tree.column("stage", width=124 if narrow else 154)
         self.tree.column("source", width=80 if narrow else 100)
         self.tree.column("out", width=82 if narrow else 100)
@@ -863,10 +929,12 @@ class Studio:
     def draw_stage(self):
         self.stage_redraw = None
         c = self.viewport
-        c.delete("all")
         w, h = c.winfo_width(), c.winfo_height()
         if min(w, h) < 5:
             return
+        if not self.live_frame or self.live_items is None:
+            c.delete("all")
+            self.live_items = self.displayed_live_image = None
         if self.selected:
             self.pick.configure(
                 text="  Change videos", style="Soft.TButton", image=self.icon("add", TEXT, 16)
@@ -874,6 +942,30 @@ class Studio:
             self.pick.lift()
             self.pick.place(in_=self.transport, anchor="w", x=12, y=0, relx=0, rely=0.5)
             self.metadata.pack_configure(padx=(158, 4))
+        if self.live_frame:
+            image, name, index, total = self.live_frame
+            if not self.selected:
+                self.pick.place_forget()
+            label = f"●  LIVE    {index:,} / {total:,}" + ("    " + name[:25] if w > 410 else "")
+            if self.live_items is None:
+                picture = c.create_image(w // 2, h // 2, image=image)
+                bg = c.create_line(0, 23, 1, 23, capstyle="round", fill="#101316")
+                badge = c.create_text(22, 23, text=label, anchor="w", font=SMALL, fill=ACCENT)
+                self.live_items = picture, bg, badge
+            else:
+                picture, bg, badge = self.live_items
+                c.itemconfigure(picture, image=image)
+                c.coords(picture, w // 2, h // 2)
+                c.itemconfigure(badge, text=label)
+            # Tk deletes a PhotoImage as soon as its last Python reference
+            # goes away. Keep the displayed frame through the redraw delay
+            # and release it only after the canvas has the replacement.
+            self.displayed_live_image = image
+            x1, y1, x2, y2 = c.bbox(badge)
+            c.coords(bg, x1-2, 23, x2+2, 23)
+            c.itemconfigure(bg, width=y2-y1+10)
+            return
+        if self.selected:
             self.request_poster()
             if self.poster:
                 skip = max(1, math.ceil(max(self.poster.width() / w, self.poster.height() / h)))
@@ -928,7 +1020,14 @@ class Studio:
         if h > 320:
             c.create_text(cx, cy + 106, text="or press Ctrl + O", font=SMALL, fill="#858d9b")
 
-    def queue_view(self, jobs, visible, working, can_open, can_cancel):
+    def queue_view(self, jobs, visible, working, can_open, can_cancel, *, can_stop_queue=True):
+        # With one job the monitor already shows the name, rate, progress and
+        # cancel action. Give that area to the preview until there is a queue.
+        single = working and len(jobs) == 1 and not can_stop_queue and self.filter.get() == "All jobs"
+        if single and self.queue_panel.winfo_manager():
+            self.queue_panel.grid_remove()
+        elif not single and not self.queue_panel.winfo_manager():
+            self.queue_panel.grid(pady=self.queue_margin)
         # A filter with no matches must still be accessible to change it back.
         self.queue_layout(not jobs and not working)
         self.count.configure(text=str(len(jobs)))
@@ -951,7 +1050,7 @@ class Studio:
             else:
                 self.monitor.grid_remove()
         for widget, show in (
-            (self.cancel_queue_button, working),
+            (self.cancel_queue_button, working and can_stop_queue),
             (self.cancel_button, can_cancel),
             (self.result_button, can_open and not can_cancel),
         ):

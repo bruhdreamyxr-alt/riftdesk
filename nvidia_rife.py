@@ -155,7 +155,7 @@ class GuardedInference:
         self.warp = warp
         self.spec = spec
         self.backend = backend
-        self.exact = backend != "tensorrt" or quality in {"lossless rgb", "match source"}
+        self.exact = backend != "tensorrt" or quality in {"lossless rgb", "match source", "compatible mp4", "rgb avi"}
         self.checkpoint = checkpoint
         self.directory = directory
         self.warn = warn

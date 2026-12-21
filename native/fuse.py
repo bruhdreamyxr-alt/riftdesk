@@ -22,7 +22,41 @@ def fuse(param):
             out.append(lines[i])
             i+=1
     assert count==40
-    return fuse_refinements([line.split() for line in out])
+    layers = [line.split() for line in out]
+    simplify_inputs(layers)
+    return fuse_refinements(layers)
+
+
+def simplify_inputs(layers):
+    """Eliminate full-frame temporaries before the first flow block."""
+    # The export creates a spatial timestep as (RGB[0] * 0 + 1) * in2.
+    # The worker already supplies a padded, half-stored map in in2 and RGB
+    # comes from finite byte inputs. Multiplication by one is exact.
+    start = next(i for i, row in enumerate(layers) if row[1] == '/Concat')
+    assert [row[1] for row in layers[start:start+5]] == [
+        '/Concat', '/Slice', '/Mul', '/Add', '/Mul_1']
+    split = layers[start+5]
+    assert split[:5] == ['Split', 'splitncnn_0', '1', '5', '/Mul_1_output_0']
+    for index, blob in enumerate(layers[start][4:6]):
+        branch = next(row for row in layers if row[1] == f'splitncnn_input{index}')
+        assert branch[3] == '7' and branch[-1] == blob
+        branch[3] = '6'
+        branch.pop()
+    split[4] = 'in2'
+    del layers[start:start+5]
+
+    # Bilinear interpolation operates independently per channel. Preserve
+    # the order, parameters and half-storage boundaries, but concatenate only
+    # the 1/16-resolution results instead of 15 full-resolution channels.
+    start = next(i for i, row in enumerate(layers) if row[1] == '/Concat_1')
+    concat, resize = layers[start:start+2]
+    assert concat[:4] == ['Concat', '/Concat_1', '5', '1']
+    assert resize[:5] == ['Interp', '/block0/Resize', '1', '1', concat[9]]
+    reduced = []
+    for index, source in enumerate(concat[4:9]):
+        name = f'/block0/ResizeInput{index}'
+        reduced.append(['Interp', name, '1', '1', source, name + '_output_0', *resize[6:]])
+    layers[start:start+2] = reduced + [[*concat[:4], *(row[5] for row in reduced), resize[5], *concat[10:]]]
 
 
 def fuse_refinements(layers):
@@ -48,6 +82,32 @@ def fuse_refinements(layers):
         layers[start:end+1] = [[
             'RefineInput', current + '/RefineInput', '7', '1',
             *sources, timestep, resize[5], flow[6], chain[-1][6], f'0={8 >> block}'
+        ]]
+
+    # The final 2x pixel shuffle takes each consecutive group of four
+    # deconvolution channels to one output channel. Only motion and mask are
+    # consumed at this stage. Resize_2 has unit scale in this pinned graph.
+    tail = next(i for i, row in enumerate(layers) if row[1] == '/block4/lastconv/lastconv.1/DepthToSpace')
+    assert layers[tail][0] == 'PixelShuffle' and layers[tail][6:] == ['0=2']
+    assert layers[tail+1][1] == '/block4/Resize_2' and layers[tail+1][6:] == ['0=2']
+    sources = [row[4] for row in layers[tail:] if row[0] == 'rife.Warp']
+    flow = next(row[4] for row in layers[tail:] if row[1] == '/Add_4')
+    assert len(sources) == 2 and layers[-1][6] == 'out0'
+    layers[tail:] = [['FinalBlend', '/FinalBlend', '4', '1', *sources, flow, layers[tail][4], 'out0']]
+
+    # Replace full-size bilinear resize, crop and flow update together.
+    # Keep the packed flow split, and generate only sampled auxiliary pixels.
+    for block in range(4):
+        end = next(i for i, row in enumerate(layers) if row[1] == f'splitncnn_{14 + 10 * block}')
+        up, branch, crop, update = layers[end-4:end]
+        assert [up[0], branch[0], crop[0]] == ['Interp', 'Split', 'Crop']
+        assert branch[5] == layers[end+1][9] and update[4 + int(update[2])] == layers[end][4]
+        assert update[0] == ('BinaryOp' if not block else 'Eltwise')
+        assert float(up[7][2:]) == float(up[8][2:]) == 16 >> block
+        inputs = [up[4]] + ([update[4]] if block else [])
+        layers[end-4:end] = [[
+            'FlowUpdate', f'/block{block}/FlowUpdate', str(len(inputs)), '2',
+            *inputs, branch[5], layers[end][4], f'0={16 >> block}'
         ]]
 
     # Split layers give every intermediate blob exactly one consumer.

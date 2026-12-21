@@ -6,9 +6,13 @@
 #include <io.h>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <algorithm>
 #include <memory>
 #include <future>
+#include <thread>
+#include <mutex>
+#include <condition_variable>
 #include <deque>
 #include <vector>
 #include <stdexcept>
@@ -33,22 +37,28 @@ struct Frame {
     VkMat pixels, features;
 };
 using Image = std::shared_ptr<Frame>;
-static bool can_overlap(int w,int h) {
-    // Reserve room for the iGPU, encoder and other apps. One extra RGB input,
-    // one outgoing RGB buffer, and headroom for WIC's temporary allocations.
+// Number of CPU RGB frames outstanding, including decodes still in flight.
+// Preserve serial I/O under memory pressure or when requested for comparison.
+static int prefetch_depth(int w,int h) {
     MEMORYSTATUSEX memory{};
     memory.dwLength=sizeof(memory);
-    const uint64_t reserve=2ull<<30;
-    const uint64_t budget=uint64_t(w)*h*3*4;
-    return GetActiveProcessorCount(ALL_PROCESSOR_GROUPS)>=4 &&
-           GlobalMemoryStatusEx(&memory) && memory.ullAvailPhys>=reserve+budget &&
-           memory.ullAvailPageFile>=reserve+budget &&
-           !GetEnvironmentVariableW(L"RIFTDESK_SERIAL_IO",nullptr,0);
+    const auto cpus=GetActiveProcessorCount(ALL_PROCESSOR_GROUPS);
+    const uint64_t frame=uint64_t(w)*h*3;
+    if (cpus<4 || GetEnvironmentVariableW(L"RIFTDESK_SERIAL_IO",nullptr,0) ||
+        !GlobalMemoryStatusEx(&memory)) return 0;
+    const auto available=(std::min)(memory.ullAvailPhys,memory.ullAvailPageFile);
+    // Allow for outgoing RGB and WIC working storage as well as queued inputs.
+    if (cpus>=6 && available >= (3ull<<30)+8*frame) return 3;
+    return available >= (2ull<<30)+4*frame ? 1 : 0;
 }
 struct Arena {
     VkBlobAllocator blobs;
     VkStagingAllocator staging;
     Option opt;
+    // Read-only model input. Reuse only after the previous submission of
+    // this lane has completed, and only for the exact same float timestamp.
+    VkMat timestep;
+    float timestamp = -1.f;
     explicit Arena(RIFE& model) : blobs(model.vkdev), staging(model.vkdev), opt(model.flownet.opt) {
         opt.blob_vkallocator = opt.workspace_vkallocator = &blobs;
         opt.staging_vkallocator = &staging;
@@ -74,6 +84,9 @@ struct Job {
     RIFE& net;
     int w,h,pw,ph;
     Arena input;
+    // Keep the mapped upload range separate from the allocator's temporaries.
+    // It is consumed only by preproc, never by the inference lanes.
+    VkMat mappedUpload;
     std::vector<std::unique_ptr<Arena>> lanes;
     struct Output {
         Image a,b;
@@ -83,13 +96,13 @@ struct Job {
         std::future<int> done; // wait before releasing a command buffer on exceptions
     };
     std::deque<Output> pending;
-    bool overlap;
+    const int lookahead;
     std::future<void> writing;
     size_t active=0, turn=0;
     int predictions=0;
     Job(RIFE& model,int width,int height,int threads)
       : net(model),w(width),h(height),pw((w+63)/64*64),ph((h+63)/64*64),input(model),
-        overlap(can_overlap(w,h)) {
+        lookahead(prefetch_depth(w,h)) {
         for(int i=0;i<threads;++i) lanes.emplace_back(new Arena(model));
     }
     Image load(IWICImagingFactory* factory,const std::wstring& folder,int i) {
@@ -109,18 +122,40 @@ struct Job {
         require(SUCCEEDED(source->CopyPixels(nullptr,w*3,w*h*3,result->rgb->data())));
         return result;
     }
-    void prepare(Image& img) {
+    void prepare(Image& img,VkCompute* joined=nullptr) {
         if (!img->features.empty()) return;
-        VkCompute cmd(net.vkdev);
+        if (!joined) {
+            VkCompute cmd(net.vkdev);
+            prepare(img,&cmd);
+            require(!cmd.submit_and_wait());
+            return;
+        }
+        VkCompute& cmd=*joined;
         VkMat uploaded;
         Mat raw(w,h,img->rgb->data(),size_t(3),1);
-        cmd.record_clone(raw,uploaded,input.opt);
+        // On coherent unified memory the shader can read the host copy
+        // directly. The preceding upload has already completed: standalone
+        // prepares wait here, and a joined prepare is restricted to one lane
+        // and one new image per submission (the next prediction drains it).
+        if (net.vkdev->info.type()==1 && input.blobs.mappable && input.blobs.coherent) {
+            if (mappedUpload.empty()) mappedUpload.create_like(raw,&input.blobs);
+            if (!mappedUpload.empty() && mappedUpload.data->mapped_ptr) {
+                std::memcpy(mappedUpload.mapped_ptr(),raw.data,img->rgb->size());
+                // Same state as NCNN's host-written staging buffer. NCNN
+                // records the HOST_WRITE -> COMPUTE barrier in transform().
+                mappedUpload.data->access_flags=VK_ACCESS_HOST_WRITE_BIT;
+                mappedUpload.data->stage_flags=VK_PIPELINE_STAGE_HOST_BIT;
+                uploaded=mappedUpload;
+            }
+        }
+        if (uploaded.empty()) cmd.record_clone(raw,uploaded,input.opt);
+        require(!uploaded.empty());
         img->pixels.create(pw,ph,3,size_t(2),1,&input.blobs);
         transform(cmd,net.rife_preproc,uploaded,img->pixels);
         auto ex=input.extractor(net);
         require(!ex.input("in0",img->pixels));
         require(!ex.extract("/encode/cnn3/ConvTranspose_output_0",img->features,cmd));
-        require(!cmd.submit_and_wait() && !img->features.empty());
+        require(!img->features.empty());
     }
     void drain() {
         auto& frame=pending.front();
@@ -134,7 +169,7 @@ struct Job {
         // Keep all Vulkan ownership on this thread. Only immutable RGB bytes
         // cross to the pipe writer, and at most one write is in flight.
         if (writing.valid()) writing.get();
-        if (overlap) {
+        if (lookahead) {
             writing=std::async(std::launch::async,[pixels](){send_data(pixels->data(),pixels->size());});
         } else send_data(pixels->data(),pixels->size());
     }
@@ -146,15 +181,24 @@ struct Job {
         if (t==0) return;
         out.b=right;
         prepare(left);
-        prepare(right);
         Arena& lane=*lanes[turn++%lanes.size()];
         out.cmd.reset(new VkCompute(net.vkdev));
         auto& cmd=*out.cmd;
-        VkMat step, result, cropped;
-        step.create(pw,ph,1,size_t(2),1,&lane.blobs);
-        std::vector<vk_constant_type> params(4);
-        params[0].i=pw; params[1].i=ph; params[2].i=step.cstep; params[3].f=t;
-        cmd.record_pipeline(net.rife_v4_timestep,std::vector<VkMat>{step},params,step);
+        // In single-lane mode the next prediction must wait for this one.
+        // Record the fresh frame's feature pass directly before the flow pass,
+        // avoiding a separate submit and fence wait. Multiple lanes can share
+        // features across queues, so they still wait for a standalone prepare.
+        prepare(right,lanes.size()==1 ? &cmd : nullptr);
+        VkMat result, cropped;
+        auto& step=lane.timestep;
+        if (step.empty() || lane.timestamp!=t) {
+            step.create(pw,ph,1,size_t(2),1,&lane.blobs);
+            require(!step.empty());
+            std::vector<vk_constant_type> params(4);
+            params[0].i=pw; params[1].i=ph; params[2].i=step.cstep; params[3].f=t;
+            cmd.record_pipeline(net.rife_v4_timestep,std::vector<VkMat>{step},params,step);
+            lane.timestamp=t;
+        }
         auto ex=lane.extractor(net);
         require(!ex.input("in0",left->pixels) && !ex.input("in1",right->pixels) && !ex.input("in2",step));
         require(!ex.input("/encode/cnn3/ConvTranspose_output_0",left->features));
@@ -169,22 +213,78 @@ struct Job {
         ++active;
         ++predictions;
     }
+    // A small ordered queue shared by one or two persistent WIC decoders.
+    // The render thread alone owns Vulkan allocations and the output stream.
+    struct Inputs {
+        Job& job;
+        const std::wstring& path;
+        const int count;
+        std::mutex guard;
+        std::condition_variable changed;
+        int claimed=0, consumed=0;
+        bool stopping=false;
+        Image ready[3];
+        std::thread threads[2];
+
+        Inputs(Job& job_,const std::wstring& path_,int n)
+            : job(job_),path(path_),count(n) {
+            const int workers=job.lookahead==3 ? 2 : job.lookahead;
+            for(int i=0;i<workers;++i) {
+                threads[i]=std::thread(&Inputs::decode,this);
+            }
+        }
+        ~Inputs() {
+            {
+                std::lock_guard<std::mutex> lock(guard);
+                stopping=true;
+            }
+            changed.notify_all();
+            for(auto& thread:threads) if(thread.joinable()) thread.join();
+        }
+        void decode() {
+            require(SUCCEEDED(CoInitializeEx(nullptr,COINIT_MULTITHREADED)));
+            {
+                // One factory per thread. Release all WIC objects before
+                // uninitializing that thread's COM apartment.
+                Com<IWICImagingFactory> local;
+                require(SUCCEEDED(CoCreateInstance(CLSID_WICImagingFactory,nullptr,
+                            CLSCTX_INPROC_SERVER,IID_PPV_ARGS(&local.ptr))));
+                std::unique_lock<std::mutex> lock(guard);
+                for(;;) {
+                    changed.wait(lock,[&]{
+                        return stopping || claimed==count || claimed-consumed<job.lookahead;
+                    });
+                    if (stopping || claimed==count) break;
+                    int index=claimed++;
+                    lock.unlock();
+                    Image image=job.load(local.ptr,path,index);
+                    lock.lock();
+                    if (stopping) break;
+                    // Slots stay reserved until consumed in index order,
+                    // including when the second decoder finishes first.
+                    ready[index%3]=std::move(image);
+                    changed.notify_all();
+                }
+            }
+            CoUninitialize();
+        }
+        Image take(IWICImagingFactory* factory) {
+            if (!threads[0].joinable()) return job.load(factory,path,consumed++);
+            std::unique_lock<std::mutex> lock(guard);
+            changed.wait(lock,[&]{return stopping || ready[consumed%3];});
+            Image frame=std::move(ready[consumed++%3]);
+            lock.unlock();
+            changed.notify_all();
+            return frame;
+        }
+    };
     void run(IWICImagingFactory* factory,const std::wstring& path,int n,int target,const Bytes& holds) {
-        Image left=load(factory,path,0);
-        std::future<Image> prefetched;
+        Inputs inputs(*this,path,n);
+        Image left=inputs.take(factory);
         int j=0;
         const double scale=double(n)/target;
         for(int i=0;i<n;++i) {
-            Image right=i+1<n ? (prefetched.valid() ? prefetched.get() : load(factory,path,i+1)) : left;
-            if (overlap && i+2<n) {
-                prefetched=std::async(std::launch::async,[this,factory,&path,index=i+2](){
-                    // The factory and this CPU thread share the COM MTA.
-                    require(SUCCEEDED(CoInitializeEx(nullptr,COINIT_MULTITHREADED)));
-                    auto image=load(factory,path,index);
-                    CoUninitialize();
-                    return image;
-                });
-            }
+            Image right=i+1<n ? inputs.take(factory) : left;
             const bool same=(left==right || *left->rgb==*right->rgb);
             if(same) right=left;
             while(j<target) {

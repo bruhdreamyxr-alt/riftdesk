@@ -127,6 +127,48 @@ class Pipeline(unittest.TestCase):
         self.assertEqual(self.samples(self.src), self.samples(self.target)[::2])
         self.assertEqual(self.audio_hash(self.src), self.audio_hash(self.target))
 
+    def test_midpoint_stream_matches_complete_ntsc_sequence(self):
+        self.make(video_extra=("-colorspace", "bt709", "-chroma_sample_location", "center"))
+        n = self.prepare()
+        self.info.update(source_frames=n, cuts={3, 7}, repeats={9})
+        # Populate each generated slot with a different, known RGB frame.
+        for index in range(1, n):
+            shutil.copyfile(self.decoded / f"{index + 1:08d}.png", self.rendered / f"{2*index:08d}.png")
+        self.export(quality="match source")
+        baseline = self.target
+        rgb = subprocess.check_output([FFMPEG, "-v", "error", "-i", "%08d.png",
+                                       "-pix_fmt", "rgb24", "-f", "rawvideo", "pipe:1"],
+                                      cwd=self.rendered, timeout=20)
+        size = 160 * 90 * 3
+        frames = [rgb[i:i+size] for i in range(0, len(rgb), size)]
+        self.assertEqual(len(frames), self.count)
+        for fmt in ("rgb24", "gbrp"):
+            def produce(stop):
+                for frame in frames:
+                    yield frame if fmt == "rgb24" else frame[1::3] + frame[2::3] + frame[::3]
+            self.target = self.root / (fmt + ".mp4")
+            stream = self.info["stream"] = p.RawFrameStream(produce, 160, 90, self.count, fmt)
+            self.export(quality="match source")
+            self.assertTrue(stream.midpoints)
+            self.assertEqual(self.samples(baseline), self.samples(self.target))
+            self.assertEqual(self.audio_hash(baseline), self.audio_hash(self.target))
+        self.target = self.root / "rgb.mp4"
+        self.export(quality="lossless rgb")
+        self.assertFalse(stream.midpoints)
+
+    def test_match_preserves_centered_chroma_on_edges(self):
+        self.make(rate="12", length="0.5", audio=None,
+                  video_extra=("-chroma_sample_location", "center", "-colorspace", "bt709"))
+        self.assertEqual(self.info["chroma_location"], "center")
+        n = p.decode(FFMPEG, self.src, self.decoded, self.info, "match source", lambda _: None, active)
+        self.count = n * 2
+        for i in range(self.count):
+            shutil.copyfile(self.decoded / f"{i // 2 + 1:08d}.png", self.rendered / f"{i + 1:08d}.png")
+        result = self.export(quality="match source")
+        self.assertEqual(result["chroma_location"], "center")
+        self.assertIn("chromalin=center", p.display_rgb(result))
+        self.assertEqual(self.samples(self.src), self.samples(self.target)[::2])
+
     def test_match_custom_rate_uses_only_coincident_source_frames(self):
         self.make(rate="8", length="1", audio=None)
         self.info.update(output_rate=Fraction(12), source_frames=8)

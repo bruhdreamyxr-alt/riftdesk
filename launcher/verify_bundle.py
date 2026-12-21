@@ -13,6 +13,8 @@ sys.path.insert(0, str(ROOT))
 
 def check(folder):
     import desktop
+    from anti_warp import AdaptiveAntiWarp
+    assert AdaptiveAntiWarp(1920, 1080).local is not None
     import tkinter as tk
     from latest import _SHA256
     import hashlib
@@ -34,7 +36,10 @@ def check(folder):
         for tool in (app.ffmpeg, app.ffprobe, app.rife426, app.dain, app.vspipe):
             assert tool and Path(tool).resolve().is_relative_to(ROOT) and Path(tool).is_file(), tool
         assert app.native.exe.is_file()
-        assert len(app.vulkan_choices) == 9 and "v46" not in app.vulkan_choices
+        assert len(app.vulkan_choices) == 7 and "v46" not in app.vulkan_choices
+        order = [model["id"] for model in app.config()["models"]]
+        assert order[:5] == ["v426", "rife-v4.26-large", "v426cuda", "v426trt", "rifevs"], order
+        assert not any(key.startswith("rife-v4.22") for key in order)
         assert gui.preset.get() == "Match source"
         assert app.vs_ready and app.dain_ready
         sample = ROOT / "Samples/RiftDesk Demo 12fps.mp4"
@@ -47,6 +52,7 @@ def check(folder):
                 clip = sample if key == "v426" else source
                 job = app.register(clip.name, key, 2, "match source", None, True, 0)
                 job.input = clip
+                job.anti_warp = key == "v426"
                 job.protect_cuts = False
                 app.perform(job)
                 result = {"model": key, "status": job.status, "message": job.message, "frames": job.frames}
@@ -62,6 +68,8 @@ def check(folder):
                 assert props["pix_fmt"] == desktop.probe(app.ffprobe, clip)["pix_fmt"]
                 if key == "v426":
                     assert props["has_audio"]
+                    if result["streaming"]:
+                        assert job.antiWarpChecked > 0
         assert not any(app.scratch.iterdir())
     finally:
         app.shutdown()

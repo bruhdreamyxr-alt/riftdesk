@@ -19,7 +19,7 @@ HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent
 APP = ("RiftDesk.pyw", "VERSION", "README.md", "START-HERE.md", "CUDA-SETUP.md",
        "app.py", "desktop.py", "studio.py", "launcher/RiftDesk.ico", "engine.py", "latest.py", "pipeline.py", "rife_dependency.py",
-       "installed_updates.py", "nvidia_rife.py", "vulkan_profile.py", "vulkan_stream.py", "vs_stream.py",
+       "installed_updates.py", "anti_warp.py", "live_preview.py", "nvidia_rife.py", "vulkan_profile.py", "vulkan_stream.py", "vs_stream.py",
        "updates.py", "updates.json", "Samples/RiftDesk Demo 12fps.mp4")
 GITHUB_MAX = 2**31
 
@@ -70,18 +70,19 @@ def collect(payload, scratch):
     expected = inventory()
     if set(files).difference(APP, {"verify_bundle.py"}) != set(expected):
         raise ValueError("Staging must match the approved dependency inventory.")
-    required = ("bin/vulkan426/rift-vulkan.exe", "bin/ffmpeg.exe", "bin/ffprobe.exe",
+    required = ("bin/vulkan426/rift-vulkan.exe", "bin/vulkan426/rift-anti-warp.dll",
+                "bin/ffmpeg.exe", "bin/ffprobe.exe",
                 "bin/vulkan426/rife-ncnn-vulkan.exe", "bin/dain/dain-ncnn-vulkan.exe",
                 "bin/vapoursynth/vspipe.exe", "bin/vapoursynth/imwri.dll",
                 "bin/vapoursynth/librife_windows_x86-64.dll", "Practical-RIFE/train_log/flownet.pkl")
     missing = sorted(set(required).difference(files))
     if missing:
         raise ValueError(f"Missing release dependencies: {missing}")
-    variants = ("22", "22-lite", "23", "24", "25", "25-lite", "25-heavy", "26-large")
+    variants = ("23", "24", "25", "25-lite", "25-heavy", "26-large")
     models = {f"models/rife-v4.{variant}/flownet.{ext}" for variant in variants for ext in ("bin", "param")}
     if {name for name in files if name.startswith("models/")} != models or not all(
             f"bin/vulkan426/rife-v4.26/flownet.{ext}" in files for ext in ("bin", "param")):
-        raise ValueError("Expected RIFE 4.22 through 4.26 with eight additional variants.")
+        raise ValueError("Expected RIFE 4.23 through 4.26 with six additional variants.")
     version = files["VERSION"].read_text().strip()
     config = scratch / "standalone.json"
     config.write_text(json.dumps(dict(version=version, vulkan_models=1 + len(variants))), encoding="ascii")
@@ -104,7 +105,7 @@ def collect(payload, scratch):
     return files
 
 
-def build(payload, exe):
+def build(payload, exe, *, private_test=False):
     if sys.version_info[:2] != (3, 14) or sys.maxsize < 2**32 or sys.platform != "win32":
         raise SystemExit("Build with Windows x64 CPython 3.14 and Tcl/Tk.")
     exe.parent.mkdir(parents=True, exist_ok=True)
@@ -126,6 +127,7 @@ def build(payload, exe):
         table.write_text(str(total) + "\n" + "\n".join(rows) + "\n", encoding="utf-8")
         draft = folder / "RiftDesk.exe"
         subprocess.run([str(compiler), "/nologo", "/target:winexe", "/platform:x64", "/optimize+",
+                        *(["/define:PRIVATE_TEST"] if private_test else []),
                         "/utf8output", "/r:System.IO.Compression.dll", "/r:System.Windows.Forms.dll",
                         "/r:System.Drawing.dll", f"/win32icon:{HERE / 'RiftDesk.ico'}",
                         f"/resource:{HERE / 'RiftDesk.png'},Logo",
@@ -148,5 +150,6 @@ if __name__ == "__main__":
     cli = argparse.ArgumentParser()
     cli.add_argument("payload", type=Path)
     cli.add_argument("exe", type=Path)
+    cli.add_argument("--private-test", action="store_true", help="Open as a clearly labeled portable test build")
     options = cli.parse_args()
-    build(options.payload.resolve(), options.exe.resolve())
+    build(options.payload.resolve(), options.exe.resolve(), private_test=options.private_test)

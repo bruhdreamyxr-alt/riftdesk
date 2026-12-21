@@ -17,12 +17,18 @@ class ResourcePolicy(unittest.TestCase):
         normal = p.video_workers(1920, 1080, 12, 8000)
         large = p.video_workers(3840, 2160, 12, 8000)
         scarce = p.video_workers(3840, 2160, 12, 1600)
-        self.assertEqual(normal["decodeWrite"], 8)
+        self.assertEqual(normal["decodeWrite"], 10)
         self.assertGreater(normal["decodeWrite"], large["decodeWrite"])
         self.assertGreater(large["decodeWrite"], scarce["decodeWrite"])
         self.assertEqual(scarce["decodeRead"], 1)
         self.assertEqual(scarce["decodeWrite"], 1)
-        self.assertTrue(all(1 <= c <= 8 for c in normal.values()))
+        self.assertTrue(all(1 <= c <= 8 for k, c in normal.items() if k != "decodeWrite"))
+
+    def test_extra_png_threads_require_hd_and_headroom(self):
+        for w, h, cpus, ram in ((1920, 1080, 11, 8000), (1920, 1080, 12, None),
+                               (1920, 1080, 12, 3800), (640, 480, 12, 8000)):
+            self.assertLessEqual(p.video_workers(w, h, cpus, ram)["decodeWrite"], 8)
+        self.assertEqual(p.video_workers(1920, 1080, 12, 5600)["decodeWrite"], 10)
 
     def test_single_cpu_and_unknown_memory(self):
         lite = p.video_workers(640, 360, 1, None)

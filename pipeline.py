@@ -26,6 +26,7 @@ MAX_OUTPUT_FPS = 480
 MAX_OUTPUT_FRAMES = 60_000
 _PIXELS = 4096 * 4096
 _PROFILES = {"fast": ("superfast", "20"), "balanced": ("veryfast", "18"), "high": ("medium", "16"),
+             "compatible mp4": ("veryfast", "12"), "rgb avi": (None, None),
              "lossless rgb": ("ultrafast", "0"), "match source": ("ultrafast", "0")}
 _FLAGS = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 _FILE = re.compile(r"([0-9]{8})\.png\Z", re.ASCII)
@@ -111,7 +112,13 @@ def video_workers(width: int, height: int, cpus: int, available_mib: int | None)
     if pixels > 1920 * 1080 or ram < 4096:
         filters, read = min(filters, max(1, pressure // 2)), min(read, max(1, pressure // 2))
         write = min(write, max(1, pressure))
-    return {"decodeRead": read, "decodeWrite": write, "encodeRead": read,
+    # PNG encoding can use more independent frames before inference begins.
+    # Leave two logical processors free for decoding, filters and the UI.
+    png_workers = write
+    if (1280 * 720 <= pixels <= 1920 * 1080 and cpus >= 12
+            and (available_mib or 0) >= 4096 and pressure >= 10):
+        png_workers = 10
+    return {"decodeRead": read, "decodeWrite": png_workers, "encodeRead": read,
             "encodeWrite": write, "filters": filters}
 
 
@@ -165,8 +172,8 @@ def probe(ffprobe: str, source: Path, cancelled=lambda: False) -> dict:
         raise ValueError("Choose a nonempty local video.")
     columns = ("stream=index,codec_type,codec_name,width,height,r_frame_rate,avg_frame_rate,"
                "time_base,start_time,nb_frames,duration,duration_ts,pix_fmt,sample_aspect_ratio,"
-               "color_range,color_space,color_primaries,color_transfer,field_order:stream_disposition=attached_pic:"
-               "stream_side_data=rotation:format=duration,start_time")
+               "color_range,color_space,color_primaries,color_transfer,chroma_location,field_order:stream_disposition=attached_pic:"
+               "stream_side_data=rotation:format=format_name,duration,start_time")
     args = [str(ffprobe), "-hide_banner", "-v", "error", *_VIDEO_INPUT,
             "-max_pixels", str(_PIXELS), "-threads", "1", "-show_entries", columns, "-of", "json", str(src)]
     try:
@@ -248,7 +255,9 @@ def probe(ffprobe: str, source: Path, cancelled=lambda: False) -> dict:
         "width": width, "height": height, "fps": f"{rate.numerator}/{rate.denominator}",
         "duration": duration, "estimated_frames": max(1, round(duration * float(rate))),
         "video_index": int(video["index"]), "has_audio": audio is not None,
+        "container": container.get("format_name"), "video_codec": video.get("codec_name"),
         "pix_fmt": pix_fmt, "color_range": video.get("color_range"),
+        "chroma_location": video.get("chroma_location"),
         "color_space": video.get("color_space"), "color_primaries": video.get("color_primaries"),
         "color_transfer": video.get("color_transfer"),
         "audio_index": int(audio["index"]) if audio else None,
@@ -397,13 +406,26 @@ def _full_range(info):
     return info.get("color_range") == "pc" or info.get("pix_fmt", "").startswith("yuvj")
 
 
+def _chroma(info):
+    location = info.get("chroma_location")
+    if (location in {"left", "center", "topleft", "top", "bottomleft", "bottom"}
+            and info.get("pix_fmt", "").replace("yuvj", "yuv").startswith("yuv420")):
+        return location
+    return None
+
+
+def display_rgb(info):
+    return source_rgb(info, matching=bool(_match_format(info)) and not info.get("hdr"))
+
+
 def source_rgb(info, *, matching=False):
     """Normalize once at source resolution, before inference or preview resizing."""
     if matching:
         # Use the same high-precision converter in both directions. Mixing
         # rounding rules can make flat colors pulse between source frames.
         levels = "full" if _full_range(info) else "limited"
-        return (f"zscale=matrixin={_matrix(info)}:rangein={levels}:matrix=gbr:range=full,"
+        chroma = f":chromalin={_chroma(info)}" if _chroma(info) else ""
+        return (f"zscale=matrixin={_matrix(info)}:rangein={levels}:matrix=gbr:range=full{chroma},"
                 "format=gbrp,format=rgb24")
     if not info.get("pix_fmt", "").startswith(("yuv", "nv", "p0", "p2", "p4", "uyvy", "yuyv")):
         return "format=rgb24"
@@ -418,7 +440,25 @@ def source_rgb(info, *, matching=False):
     return "scale=" + ":".join(options) + ":out_range=pc,format=rgb24"
 
 
-def _export_color(info, rgb, pixel_format, matching):
+def export_suffix(info, quality):
+    """Keep untagged Windows RGB footage on the same editor import path."""
+    if quality == "rgb avi":
+        return ".avi"
+    if (quality == "match source" and info.get("container") == "avi"
+            and info.get("video_codec") == "rawvideo" and info.get("pix_fmt") == "bgr24"
+            and info.get("color_range") in (None, "unknown", "unspecified", "pc")
+            and info.get("color_space") in (None, "unknown", "unspecified", "gbr")
+            and all(info.get(key) in (None, "unknown", "unspecified")
+                    for key in ("color_primaries", "color_transfer"))):
+        return ".avi"
+    return ".mp4"
+
+
+def avi_frame_bytes(width, height):
+    return ((width * 3 + 3) & ~3) * height
+
+
+def _export_color(info, rgb, pixel_format, matching, *, compatible=False):
     # PNG and raw input can have different or absent tags. Both contain full
     # range RGB. Label the actual encoded representation, preserving the
     # original primaries and transfer without applying a second gamma curve.
@@ -427,11 +467,12 @@ def _export_color(info, rgb, pixel_format, matching):
         conversion = "format=rgb24"
     else:
         matrix = _matrix(info)
-        levels = "pc" if _full_range(info) and info.get("color_space") != "gbr" else "tv"
-        if matching:
+        levels = "pc" if not compatible and _full_range(info) and info.get("color_space") != "gbr" else "tv"
+        if matching or compatible:
             output_range = "full" if levels == "pc" else "limited"
+            chroma = ":chromal=left" if compatible else (f":chromal={_chroma(info)}" if _chroma(info) else "")
             conversion = (f"format=gbrp,zscale=rangein=full:matrixin=gbr:matrix={matrix}:"
-                          f"range={output_range},format={pixel_format}")
+                          f"range={output_range}{chroma},format={pixel_format}")
         else:
             conversion = (f"scale=in_range=pc:out_range={levels}:out_color_matrix={matrix},"
                           f"format={pixel_format}")
@@ -441,6 +482,10 @@ def _export_color(info, rgb, pixel_format, matching):
             matrix = "unknown"
     tags = [f"range={levels}", f"colorspace={matrix}"]
     flags = ["-color_range", levels, "-colorspace", "rgb" if rgb else matrix]
+    if compatible:
+        flags += ["-chroma_sample_location", "left"]
+    elif matching and _chroma(info):
+        flags += ["-chroma_sample_location", _chroma(info)]
     for field, option, allowed in (("color_transfer", "color_trc", _TRANSFERS),
                                    ("color_primaries", "color_primaries", _PRIMARIES)):
         value = info.get(field)
@@ -509,7 +554,7 @@ def _hold_condition(holds):
     return condition(0, len(intervals)) if intervals else "0"
 
 
-def _match_graph(info, fmt, count, source_rate, rate, conversion, labels, sar):
+def _match_graph(info, fmt, count, source_rate, rate, conversion, labels, sar, *, midpoints=False):
     """Replace source-aligned slots with original YUV planes, without an RGB round trip.
 
     The first stream is the interpolation clock. Framesync picks the preceding
@@ -527,7 +572,11 @@ def _match_graph(info, fmt, count, source_rate, rate, conversion, labels, sar):
     # color conversion on the original input to reconcile the two streams.
     original += [f"trim=end_frame={n}", labels, f"format={fmt}",
                  clock, f"setpts=ceil(N*{count}/{n})"]
-    return (f"[0:v]{conversion},{labels},{clock},setpts=N[rendered];"
+    # For 2x, the RGB stream only needs the second slot of each pair.
+    # Duplicate the converted midpoint by reference. The first copy is
+    # overwritten with the original YUV frame by the exact same blend below.
+    duplicate = f"fps=fps={rate.numerator}/{rate.denominator}:start_time=0:round=near," if midpoints else ""
+    return (f"[0:v]{conversion},{labels},{duplicate}{clock},setpts=N[rendered];"
             f"[1:{int(info['video_index'])}]{','.join(original)}[original];"
             f"[rendered][original]blend=all_opacity=0:enable='{enable}',"
             f"setsar={sar.numerator}/{sar.denominator}:max=10000,{labels}[matched]")
@@ -557,7 +606,7 @@ def decode(ffmpeg: str, source: Path, frames_dir: Path, info: dict, quality: str
         estimate = min(estimate, limit)
     if estimate > limit + 1:
         raise ValueError(f"This export would exceed the frame limit. Use a clip of about {limit / float(rate):.1f} seconds or less.")
-    matching = quality == "match source" and bool(_match_format(info))
+    matching = quality in {"match source", "compatible mp4", "rgb avi"} and bool(_match_format(info))
     filters = [*_source_filters(info, rate), source_rgb(info, matching=matching)]
     workers = _workers(info)
     # Detect scene boundaries on the exact normalized RGB frames in this pass.
@@ -580,7 +629,7 @@ def decode(ffmpeg: str, source: Path, frames_dir: Path, info: dict, quality: str
             info["cuts"] = frozenset(int(m[1]) + 1 for line in records
                                      if (m := re.match(r"frame:(\d+)\s", line)) and int(m[1]) > 0)
         manifest.unlink()
-    lengths = {} if matching else None
+    lengths = {} if matching and quality == "match source" else None
     count, info["decoded_png_bytes"] = _count(folder, cancelled, sizes=True, lengths=lengths)
     if count > limit:
         raise ValueError("Too many decoded frames. Split the clip into smaller sections.")
@@ -623,6 +672,8 @@ class RawFrameStream:
                 width * height > _PIXELS or type(count) is not int or not 2 <= count <= MAX_OUTPUT_FRAMES):
             raise ValueError("Invalid raw video stream format, dimensions or length.")
         self.factory, self.pixel_format = factory, pixel_format
+        self.preview = None
+        self.midpoints = False
         self.width, self.height, self.count = width, height, count
         self.ready = threading.Event()
         self.last_write = 0.0
@@ -638,10 +689,14 @@ class RawFrameStream:
                     return
                 if written >= self.count or memoryview(image).nbytes != size:
                     raise ValueError("Unexpected raw video frame length or count.")
-                if pipe.write(image) != size:
+                # Keep consuming and validating the producer's complete stream,
+                # even when Match source will replace the original RGB slots.
+                if (not self.midpoints or written % 2) and pipe.write(image) != size:
                     raise BrokenPipeError("FFmpeg stopped receiving frames.")
                 written += 1
                 self.last_write = time.monotonic()
+                if self.preview and (not self.midpoints or written % 2 == 0):
+                    self.preview(written, image, self.pixel_format)
         finally:
             close = getattr(frames, "close", None)
             if close is not None:
@@ -659,6 +714,7 @@ class FrameStream:
     def __init__(self, folder, source, count, holds, check_frame):
         self.folder, self.source, self.count = folder, source, count
         self.holds, self.check_frame = holds, check_frame
+        self.preview = None
         self.ready = threading.Event()
         self.abort = threading.Event()
 
@@ -679,6 +735,8 @@ class FrameStream:
                     continue
                 with image:
                     shutil.copyfileobj(image, pipe, length=256 * 1024)
+                if self.preview:
+                    self.preview(index, path, "png")
                 break
             else:
                 return
@@ -686,11 +744,14 @@ class FrameStream:
 
 def encode(ffmpeg: str, source: Path, output_dir: Path, target: Path, info: dict, factor: int,
            quality: str, frame_count: int, progress, cancelled) -> None:
-    """Publish a complete MP4 with one video and, if enabled, the first audio stream."""
+    """Publish one complete video with optional audio after validating the stream."""
     _cancel(cancelled)
     src, folder, target = _local(source), _local(output_dir), _local(target)
-    if target.suffix.lower() != ".mp4" or not target.parent.is_dir():
-        raise ValueError("Choose a writable local MP4 destination.")
+    suffix = export_suffix(info, quality)
+    avi = suffix == ".avi"
+    compatible = quality == "compatible mp4"
+    if target.suffix.lower() != suffix or not target.parent.is_dir():
+        raise ValueError(f"Choose a writable local {suffix[1:].upper()} destination.")
     if os.path.lexists(target):
         raise FileExistsError("The destination already exists.")
     if not src.is_file() or not folder.is_dir() or type(factor) is not int or factor not in FACTORS or quality not in _PROFILES:
@@ -699,10 +760,13 @@ def encode(ffmpeg: str, source: Path, output_dir: Path, target: Path, info: dict
     rate = _rate(info.get("output_rate", source_rate * factor))
     stream = info.get("stream")
     expected = output_frames(info.get("source_frames", frame_count // factor), source_rate, rate)
+    match = _match_format(info) if quality == "match source" else None
     if (not source_rate < rate <= 16 * source_rate or not 2 <= frame_count <= MAX_OUTPUT_FRAMES
             or frame_count != expected or (not stream and _count(folder, cancelled) != frame_count)):
         raise ValueError("The generated frames are incomplete or out of sequence. Nothing was exported.")
     length = float(Fraction(frame_count) / rate)
+    if avi and shutil.disk_usage(target.parent).free < avi_frame_bytes(info["width"], info["height"]) * frame_count + 64*_MIB:
+        raise ValueError("Not enough free space for uncompressed RGB AVI. Choose Compatible MP4 or a larger drive.")
     workers = _workers(info)
     command = ["-filter_threads", str(workers["filters"]),
                "-protocol_whitelist", "file", "-f", "image2", "-pattern_type", "sequence",
@@ -712,9 +776,11 @@ def encode(ffmpeg: str, source: Path, output_dir: Path, target: Path, info: dict
     if isinstance(stream, RawFrameStream):
         if (stream.width, stream.height, stream.count) != (info["width"], info["height"], frame_count):
             raise ValueError("Raw stream dimensions or length do not match the video.")
+        stream.midpoints = bool(match and rate == 2 * source_rate and frame_count == 2 * info.get("source_frames", 0))
+        input_rate = source_rate if stream.midpoints else rate
         command = ["-filter_threads", str(workers["filters"]), "-f", "rawvideo",
                    "-pixel_format", stream.pixel_format, "-video_size", f"{stream.width}x{stream.height}",
-                   "-framerate", f"{rate.numerator}/{rate.denominator}", "-threads", "1",
+                   "-framerate", f"{input_rate.numerator}/{input_rate.denominator}", "-threads", "1",
                    "-max_pixels", str(_PIXELS), "-i", "pipe:0"]
     elif stream:
         command = ["-filter_threads", str(workers["filters"]), "-f", "image2pipe",
@@ -722,7 +788,6 @@ def encode(ffmpeg: str, source: Path, output_dir: Path, target: Path, info: dict
                    "-probesize", "32", "-analyzeduration", "1", "-threads", str(workers["encodeRead"]),
                    "-max_pixels", str(_PIXELS), "-i", "pipe:0"]
     use_audio = bool(info.get("audio_enabled", True) and info.get("has_audio"))
-    match = _match_format(info) if quality == "match source" else None
     if use_audio or match:
         if match and info.get("preview_start") is not None:
             command += ["-ss", f"{info['preview_start'] + info['video_offset']:.9f}"]
@@ -734,7 +799,13 @@ def encode(ffmpeg: str, source: Path, output_dir: Path, target: Path, info: dict
     command += ["-map", "[matched]" if match else "0:v:0", "-map_metadata", "-1", "-map_chapters", "-1", "-sn", "-dn"]
     if use_audio:
         command += ["-map", f"1:{int(info['audio_index'])}"]
-        if (info.get("audio_codec") == "aac" and abs(info["audio_offset"]) < .001 and
+        if avi:
+            # Keep the original PCM precision for uncompressed Windows sources.
+            codec = info.get("audio_codec")
+            if codec not in {"pcm_s16le", "pcm_s24le", "pcm_s32le", "pcm_u8", "pcm_f32le"}:
+                codec = "pcm_s16le"
+            command += ["-af", f"aresample=async=1:first_pts=0,atrim=end={length:.9f}", "-c:a", codec]
+        elif (info.get("audio_codec") == "aac" and abs(info["audio_offset"]) < .001 and
                 0 < info["audio_duration"] <= length + .001):
             command += ["-c:a", "copy"]
         else:
@@ -744,23 +815,29 @@ def encode(ffmpeg: str, source: Path, output_dir: Path, target: Path, info: dict
         command += ["-an"]
     sar = _ratio(info["sar"])
     preset, crf = _PROFILES[quality]
-    lossless = quality in ("lossless rgb", "match source")
+    lossless = avi or quality in ("lossless rgb", "match source")
     rgb = lossless and not match
     pixel_format = match or ("rgb24" if rgb else "yuv420p")
-    conversion, labels, tags = _export_color(info, rgb, pixel_format, bool(match))
+    conversion, labels, tags = _export_color(info, rgb, pixel_format, bool(match), compatible=compatible)
     if match:
         metadata = dict(info, source_frames=info.get("source_frames", frame_count // factor))
-        graph = _match_graph(metadata, match, frame_count, source_rate, rate, conversion, labels, sar)
+        graph = _match_graph(metadata, match, frame_count, source_rate, rate, conversion, labels, sar,
+                             midpoints=isinstance(stream, RawFrameStream) and stream.midpoints)
         command += ["-filter_complex_threads", str(workers["filters"])]
     else:
         padding = "" if lossless else "pad=ceil(iw/2)*2:ceil(ih/2)*2:0:0,"
-        vf = f"{padding}setsar={sar.numerator}/{sar.denominator}:max=10000,{conversion},{labels}"
+        # Positive-height Windows bitmaps are stored bottom up. The AVI flag
+        # changes only the header, so the row flip must accompany it.
+        filters = "format=bgr24,vflip" if avi else f"{conversion},{labels}"
+        vf = f"{padding}setsar={sar.numerator}/{sar.denominator}:max=10000,{filters}"
         command += ["-vf", vf]
     command += ["-fps_mode", "passthrough"]
     # x264 CRF 0 still quantizes 10-bit video. Constant QP 0 is lossless.
     encoders = [("libx264rgb" if rgb else "libx264",
                  ["-preset", preset, "-qp" if match else "-crf", crf,
                   "-threads:v", str(workers["encodeWrite"])])]
+    if compatible:
+        encoders[0][1].extend(["-profile:v", "high"])
     if _try_amf(quality) and rate <= 120:
         # Above 120 FPS use software H.264; real device-specific hardware
         # limits are not inferred from support for the encoder itself.
@@ -771,7 +848,10 @@ def encode(ffmpeg: str, source: Path, output_dir: Path, target: Path, info: dict
     timescale = str(rate.numerator * max(1, 1000 // rate.numerator))
     tail = ["-pix_fmt", pixel_format, *tags,
             "-video_track_timescale", timescale, "-movie_timescale", timescale,
-            "-movflags", "+faststart", "-t", f"{length:.9f}", "-f", "mp4"]
+            "-movflags", "+faststart+write_colr", "-t", f"{length:.9f}", "-f", "mp4"]
+    if avi:
+        encoders = [("rawvideo", ["-threads:v", "1"])]
+        tail = ["-pix_fmt", "bgr24", "-flipped_raw_rgb", "1", "-t", f"{length:.9f}", "-f", "avi"]
     with tempfile.TemporaryDirectory(prefix=".rift-", dir=target.parent) as tmp:
         if match:
             # Clips with many cuts can exceed Windows' command-line limit.
@@ -781,16 +861,18 @@ def encode(ffmpeg: str, source: Path, output_dir: Path, target: Path, info: dict
         info["encoder_fallback"] = False
         for encoder, options in encoders:
             _cancel(cancelled)
-            staged = Path(tmp) / (encoder + ".mp4")
+            staged = Path(tmp) / (encoder + suffix)
             args = [*command, "-c:v", encoder, *options, *tail, str(staged)]
             try:
-                written = _run(ffmpeg, args, frame_count, progress, cancelled, folder, "encoding MP4",
+                written = _run(ffmpeg, args, frame_count, progress, cancelled, folder, "encoding " + suffix[1:].upper(),
                                *((stream,) if stream else ()))
                 if written != frame_count or not staged.is_file() or not staged.stat().st_size:
                     raise _ProcessFailure("Not all output frames could be encoded. No partial file was published.")
                 info["encoder_used"] = encoder
                 break
             except _ProcessFailure as exc:
+                if avi:
+                    raise ValueError("RGB AVI failed. Check available space or choose Compatible MP4.") from exc
                 if match:
                     raise ValueError("Match source failed. Check disk space or choose Lossless RGB.") from exc
                 if lossless:

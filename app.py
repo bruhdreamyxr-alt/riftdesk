@@ -28,7 +28,8 @@ from latest import interpolate_latest, usable, unavailable_reason, tensorrt_unav
 from vulkan_stream import VulkanWorker, WorkerFailure
 from vs_stream import vapoursynth_stream
 from pipeline import (FACTORS, MAX_OUTPUT_FPS, MAX_OUTPUT_FRAMES, probe, decode,
-                      encode, system_resources, video_workers, FrameStream, output_frames, cut_holds)
+                      encode, system_resources, video_workers, FrameStream, output_frames, cut_holds,
+                      export_suffix, avi_frame_bytes)
 
 ROOT = Path(__file__).resolve().parent
 MAX_BYTES = 2 * 1024 ** 3
@@ -36,7 +37,7 @@ MAX_ACTIVE, MAX_HISTORY = 6, 40
 ALLOWED_EXT = {".mp4", ".mov", ".m4v", ".mkv", ".webm", ".avi", ".mpg", ".mpeg",
                ".ts", ".m2ts", ".wmv", ".3gp", ".flv"}
 TERMINAL = {"done", "failed", "cancelled"}
-COLORS = {"match source", "lossless rgb", "fast", "balanced", "high"}
+COLORS = {"match source", "compatible mp4", "rgb avi", "lossless rgb", "fast", "balanced", "high"}
 _FACTOR_TEXT = frozenset(map(str, FACTORS))
 ROUTE = re.compile(r"/api/jobs/([a-f0-9]{20})/(file|cancel)\Z")
 CONTROL = re.compile(r"[\x00-\x1f\x7f]+")
@@ -86,14 +87,14 @@ def clean_error(e) -> str:
 
 
 def extra_models(root):
-    """Discover supported 4.22+ variants. The default 4.26 has its own slot."""
+    """Discover supported 4.23+ variants. The default 4.26 has its own slot."""
     folder = root / "models"
     if not folder.is_dir():
         return {}
     models = {}
     for path in folder.iterdir():
         match = re.fullmatch(r"rife-v4\.([1-9][0-9]?)(?:-(?:lite|large|heavy))?", path.name)
-        if (not match or int(match[1]) < 22 or path.name == "rife-v4.26"
+        if (not match or int(match[1]) < 23 or path.name == "rife-v4.26"
                 or not path.is_dir() or path.is_symlink()):
             continue
         if all((path / f).is_file() and (path / f).stat().st_size for f in ("flownet.param", "flownet.bin")):
@@ -109,6 +110,14 @@ def model_label(key):
         return "RIFE " + key[5:].replace("-", " ").replace("lite", "Lite").replace(
             "heavy", "Heavy").replace("large", "Large")
     return {"v46": "RIFE v4.6", "v426": "RIFE v4.26"}[key]
+
+
+def model_order(model):
+    """Keep backends for the same RIFE release together, including optional ones."""
+    version = re.match(r"RIFE v(\d+)\.(\d+)\b", model["label"])
+    if not version:
+        return (0, 0)
+    return (-int(version[1]), -int(version[2]))
 
 
 class QueueFull(ValueError):
@@ -129,6 +138,8 @@ class Job:
         self.factor, self.quality, self.gpu, self.audio = factor, quality, gpu, audio
         self.target_fps: Fraction | None = None
         self.protect_cuts = True
+        self.anti_warp = False
+        self.antiWarpChecked = self.antiWarpRepaired = 0
         self.preview_start: float | None = None
         self.sceneCuts = 0
         self.overlap = False
@@ -155,7 +166,8 @@ class Job:
         keys = ("id", "name", "status", "progress", "message", "sourceFps", "targetFps",
                 "processingFps", "eta", "frames", "totalFrames", "model", "quality",
                 "factor", "sourceRate", "targetRate", "warnings", "encoder", "cpuThreads",
-                "availableRamMiB", "stageSeconds", "vulkanThreads", "scratchEstimateBytes", "sceneCuts", "overlap")
+                "availableRamMiB", "stageSeconds", "vulkanThreads", "scratchEstimateBytes", "sceneCuts", "overlap",
+                "antiWarpChecked", "antiWarpRepaired")
         result = {k: getattr(self, k) for k in keys}
         result["output"] = self.output.name if self.output else None
         result["elapsed"] = round((self.ended or time.monotonic()) - self.started, 1) if self.started else 0
@@ -165,6 +177,7 @@ class Job:
 class App:
     def __init__(self, args):
         self.output, self.scratch = args.output.resolve(), args.scratch.resolve()
+        self.preview_feed = None
         self.logical_cpu_count, _ = system_resources()
         self.output.mkdir(parents=True, exist_ok=True)
         self.scratch.mkdir(parents=True, exist_ok=True)
@@ -232,7 +245,7 @@ class App:
                 "ffmpeg": bool(self.ffmpeg and self.ffprobe), "rife": vulkan or self.vulkan426, "latest": self.latest,
                 "maxBytes": MAX_BYTES, "logicalCpuCount": self.logical_cpu_count,
                 "factors": list(FACTORS), "maxOutputFps": MAX_OUTPUT_FPS, "maxOutputFrames": MAX_OUTPUT_FRAMES, "defaultModel": ("v426" if self.vulkan426 else "v426cuda" if self.cuda426 else "v46" if vulkan else "rifevs" if self.vs_ready else "dain" if self.dain_ready else "v426"),
-                "models": [
+                "models": sorted([
                     *([{"id": "v46", "label": "RIFE v4.6", "backend": "NCNN / Vulkan", "factors": list(FACTORS),
                         "available": True, "detail": "External legacy renderer."}] if vulkan else []),
                     {"id": "v426", "label": "RIFE v4.26", "backend": "NCNN / Vulkan", "factors": list(FACTORS),
@@ -252,7 +265,7 @@ class App:
                     {"id": "dain", "label": "DAIN (legacy)", "backend": "NCNN / Vulkan",
                      "factors": list(FACTORS), "available": self.dain_ready, "gpuOnly": True,
                      "detail": "Requires the upstream DAIN executable and its best model folder. See START-HERE.md."},
-                ]}
+                ], key=model_order)}
 
     def register(self, filename: str, model: str, factor: int, quality: str,
                  gpu: int | None, audio: bool, length: int) -> Job:
@@ -327,6 +340,7 @@ class App:
         next_disk = 0.0
         phases: dict[str, float] = {}
         check_output_drive = False
+        prestart = False
         def stage_done(name, started):
             phases[name] = round(time.monotonic() - started, 3)
             self.change(job, stageSeconds=dict(phases))
@@ -365,6 +379,8 @@ class App:
                         max_frames=MAX_OUTPUT_FRAMES // multiplier, output_rate=final_fps,
                         preview_start=job.preview_start, protect_cuts=job.protect_cuts)
             width, height = int(info["width"]), int(info["height"])
+            suffix = export_suffix(info, job.quality)
+            container = suffix[1:].upper()
             if width * height > 4096 * 4096:
                 raise ValueError("This build supports up to 16.7 megapixels per frame.")
             cpus, avail_mib = system_resources()
@@ -381,6 +397,11 @@ class App:
             decoded.mkdir(); rendered.mkdir()
             decode_progress = self.stage(job, "decoding", 3, 13, "Preparing source frames")
             phase_started = time.monotonic()
+            native = job.model_key == "v426" and (avail_mib or 0) >= 2048 and width * height <= 2560 * 1440
+            # Keep an extra GiB of headroom when FFmpeg and Vulkan initialize together.
+            prestart = native and cpus >= 4 and avail_mib >= 3072 and not info.get("hdr")
+            if prestart and not cancelled():
+                self.native.prestart(self.model426, job.gpu)
             n = decode(self.ffmpeg, job.input, decoded, info, job.quality, decode_progress, stop)
             stage_done("decode", phase_started)
             if stop():
@@ -395,7 +416,11 @@ class App:
             png_bytes = info.get("decoded_png_bytes", 0)
             scratch_estimate = round(png_bytes * (multiplier + 1)) if png_bytes else None
             warnings = list(job.warnings)
-            if job.quality in {"lossless rgb", "match source"}:
+            if suffix == ".avi":
+                size = avi_frame_bytes(width, height) * count
+                if shutil.disk_usage(self.output).free < size + MIN_FREE:
+                    raise ValueError(f"RGB AVI needs at least {size / 1024**3:.2f} GiB plus free working space. Choose Compatible MP4 or a larger drive.")
+            if job.quality in {"lossless rgb", "match source", "rgb avi"}:
                 warnings = [w for w in warnings if not w.startswith("Odd dimensions")]
             if multiplier > 4:
                 warnings.append(f"{float(multiplier):.2f}× increases synthesis time and scratch disk usage without slowing the exported clip.")
@@ -408,13 +433,24 @@ class App:
                         frames=0, totalFrames=count, scratchEstimateBytes=scratch_estimate, warnings=warnings)
             phase_started = time.monotonic()
 
+            feed = getattr(self, "preview_feed", None) if job.preview_start is None else None
+            geometry = {"width": width, "height": height, "sar": info.get("sar")}
+
+            def sample(index, frame, fmt):
+                if feed and not cancelled():
+                    feed.sample(job.id, self.ffmpeg, geometry, index, frame, fmt)
+
             def processed(done, total, throughput):
                 done = max(0, min(count, int(done)))
+                if feed and done and info.get("stream") is None:
+                    original = holds.get(done)
+                    path = (decoded / f"{original:08d}.png" if original else rendered / f"{done:08d}.png")
+                    sample(done, path, "png")
                 measured = (round(float(throughput), 2) if isinstance(throughput, (int, float))
                             and math.isfinite(throughput) and throughput > 0 else None)
                 eta = round((count - done) / measured, 1) if measured else None
                 if done == count and info.get("stream") is not None:
-                    self.change(job, status="encoding", message="Finishing the MP4")
+                    self.change(job, status="encoding", message=f"Finishing the {container}")
                 self.change(job, frames=done, totalFrames=count, processingFps=measured, eta=eta,
                             progress=round(16 + done * 68 / count, 1))
 
@@ -452,8 +488,8 @@ class App:
                 self.change(job, frames=actual)
 
             target = self.output / f"{job.name} - {float(final_fps):.3f}".rstrip("0").rstrip(".")
-            target = target.with_name(target.name + f"fps [{job.id[:10]}].mp4")
-            message = "Writing MP4" + (" with source audio" if info["audio_enabled"] and info["has_audio"] else " without audio")
+            target = target.with_name(target.name + f"fps [{job.id[:10]}]{suffix}")
+            message = f"Writing {container}" + (" with source audio" if info["audio_enabled"] and info["has_audio"] else " without audio")
             # Avoid a second full processing pass on capable systems. Retain the
             # numbered files until validation and any AMF fallback are complete.
             overlap = (job.model_key in self.vulkan_choices and cpus >= 4 and
@@ -462,15 +498,23 @@ class App:
             check_output_drive = True
             next_disk = 0.0
             raw = None
-            if job.model_key == "v426" and (avail_mib or 0) >= 2048 and width * height <= 2560 * 1440:
+            guard = None
+            if native:
+                if job.anti_warp and final_fps == 2 * fps and count == 2 * n:
+                    from anti_warp import AdaptiveAntiWarp
+                    guard = AdaptiveAntiWarp(width, height)
                 raw = self.native.prepare(self.model426, decoded, width, height, n, count, job.gpu,
                     threads, holds, cuts, processed, stop,
-                    lambda workers: self.change(job, vulkanThreads=f"1:{workers}:1"))
+                    lambda workers: self.change(job, vulkanThreads=f"1:{workers}:1"), guard=guard)
+                if raw is None and prestart:
+                    self.native.discard_pending()
             elif job.model_key == "rifevs":
                 raw = vapoursynth_stream(self.vspipe, self.vs_plugin, self.vs_model, decoded,
                     rendered, n, job.factor, fps, job.gpu, threads, processed, stop, cuts=cuts)
             if raw is not None:
                 info["stream"] = raw
+                if feed:
+                    raw.preview = sample
                 self.change(job, overlap=True, scratchEstimateBytes=png_bytes,
                             warnings=[w for w in job.warnings if not w.startswith("Temporary images")])
                 try:
@@ -486,6 +530,8 @@ class App:
                     raw = None
                 else:
                     stage_done("interpolate_and_encode", phase_started)
+                    if guard is not None:
+                        self.change(job, antiWarpChecked=guard.checked, antiWarpRepaired=guard.repaired)
                     self.change(job, frames=count)
             if raw is None and overlap:
                 def check_frame(path):
@@ -494,6 +540,8 @@ class App:
                         raise ValueError("Invalid frame in interpolation stream.")
 
                 stream = info["stream"] = FrameStream(rendered, decoded, count, holds, check_frame)
+                if feed:
+                    stream.preview = sample
 
                 def encoding_progress(percent):
                     if stream.ready.is_set() and percent is not None:
@@ -534,12 +582,20 @@ class App:
             enc = info.get("encoder_used")
             message = ("Export complete · AMD AMF" if enc == "h264_amf" else
                        "Export complete · software H.264 fallback" if info.get("encoder_fallback") else "Export complete")
-            if enc == "libx264rgb":
+            if enc == "rawvideo":
+                message = "Export complete · RGB AVI"
+            elif job.quality == "compatible mp4":
+                message = "Export complete · Compatible MP4"
+            elif enc == "libx264rgb":
                 message = "Export complete · Lossless RGB"
             elif job.quality == "match source":
                 message = "Export complete · Match source"
             if cuts:
                 message += f" · {len(cuts)} protected cut{'s' if len(cuts) != 1 else ''}"
+            if guard is not None and raw is not None and guard.repaired:
+                message += f" · Anti-warp corrected {guard.repaired} frame{'s' if guard.repaired != 1 else ''}"
+            elif job.anti_warp and (guard is None or raw is None):
+                message += " · Anti-warp inactive"
             self.change(job, status="done", progress=100, message=message, eta=None, output=target, encoder=enc)
         except InterruptedError:
             if low_space and not cancelled():
@@ -557,6 +613,8 @@ class App:
             self.change(job, status="failed", progress=None, eta=None,
                         message="The job stopped unexpectedly. Check the video and installed tools.")
         finally:
+            if prestart:
+                self.native.discard_pending()
             self.change(job, ended=time.monotonic())
             with suppress(OSError):
                 job.tmp.cleanup()
@@ -661,7 +719,7 @@ class Handler(BaseHTTPRequestHandler):
                 self.json(404, {"error": "No finished output was found."})
                 return
             with f, suppress(OSError):
-                self.headers_for(200, "video/mp4", os.fstat(f.fileno()).st_size,
+                self.headers_for(200, "video/x-msvideo" if str(f.name).lower().endswith(".avi") else "video/mp4", os.fstat(f.fileno()).st_size,
                                  {"Content-Disposition": "attachment; filename*=UTF-8''" + quote(output.name, safe="")})
                 shutil.copyfileobj(f, self.wfile, 256 * 1024)
         else:

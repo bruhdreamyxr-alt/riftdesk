@@ -32,7 +32,7 @@ _SIZE = 24_636_301
 # A regression test checks these bounds against the public pipeline constants.
 _FACTORS = (2, 3, 4, 5, 6, 8, 10, 12, 16)
 _MAX_OUTPUT_FRAMES = 60_000
-_QUALITY = ("fast", "balanced", "high", "lossless rgb", "match source")
+_QUALITY = ("fast", "balanced", "high", "lossless rgb", "match source", "compatible mp4", "rgb avi")
 _BACKENDS = ("cuda", "tensorrt")
 
 

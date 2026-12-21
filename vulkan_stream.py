@@ -72,6 +72,7 @@ class VulkanWorker:
     def __init__(self, root):
         self.exe = Path(root) / "bin/vulkan426/rift-vulkan.exe"
         self.proc = self.timer = self.key = None
+        self.queues = 0  # Zero until _render reads this child's startup message.
         self.lock = threading.Lock()
         self.disabled = False
 
@@ -81,6 +82,7 @@ class VulkanWorker:
             self.timer = None
         proc, self.proc = self.proc, None
         self.key = None
+        self.queues = 0
         if proc:
             with suppress(OSError):
                 proc.kill()
@@ -99,12 +101,38 @@ class VulkanWorker:
             if self.timer is threading.current_thread():
                 self._close()
 
+    def _eligible(self, model, gpu):
+        return (os.name == "nt" and gpu != -1 and not self.disabled and self.exe.is_file()
+                and model is not None and len(str(model)) <= 229 and os.environ.get("RIFTDESK_CLASSIC") != "1"
+                and _digest(model / "flownet.param") == PARAM and _digest(model / "flownet.bin") == WEIGHTS)
+
+    def _launch(self, model, gpu):
+        self._close()
+        self.proc = subprocess.Popen([self.exe, model, str(-1 if gpu is None else gpu)],
+            cwd=self.exe.parent, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        self.key = (str(model), gpu)
+
+    def prestart(self, model, gpu):
+        """Overlap cold device/model initialization with decoding, without sending a job."""
+        with self.lock:
+            if self.proc and self.key == (str(model), gpu) and self.proc.poll() is None:
+                return
+            # This is speculative. If launch fails, prepare and _render still
+            # perform the normal checks and allow recovery via the classic CLI.
+            with suppress(OSError, MemoryError):
+                if self._eligible(model, gpu):
+                    self._launch(model, gpu)
+
+    def discard_pending(self):
+        """Discard an unused speculative child, preserving initialized idle workers."""
+        with self.lock:
+            if self.proc and not self.queues:
+                self._close()
+
     def prepare(self, model, source, width, height, n, count, gpu, threads, holds, cuts,
-                progress, cancelled, selected):
-        if (os.name != "nt" or gpu == -1 or self.disabled or not self.exe.is_file()
-                or len(str(model)) > 229 or os.environ.get("RIFTDESK_CLASSIC") == "1"):
-            return None
-        if _digest(model / "flownet.param") != PARAM or _digest(model / "flownet.bin") != WEIGHTS:
+                progress, cancelled, selected, *, guard=None):
+        if not self._eligible(model, gpu):
             return None
         sizes = [0] * n
         _sequence(source, n, cancelled, dimensions=(width, height), sizes=sizes)
@@ -124,8 +152,12 @@ class VulkanWorker:
                 if cancelled() or finished.is_set():
                     raise InterruptedError
                 try:
-                    yield from self._render(model, source, width, height, n, count, gpu,
+                    sequence = self._render(model, source, width, height, n, count, gpu,
                                             threads, holds, progress, cancelled, selected, finished, replay)
+                    if guard is not None and count == 2 * n:
+                        yield from guard.frames(sequence, holds)
+                    else:
+                        yield from sequence
                 except InterruptedError:
                     raise
                 except MemoryError:
@@ -145,13 +177,8 @@ class VulkanWorker:
         if self.timer:
             self.timer.cancel()
             self.timer = None
-        cold = not self.proc or self.proc.poll() is not None or self.key != key
-        if cold:
-            self._close()
-            self.proc = subprocess.Popen([self.exe, model, str(-1 if gpu is None else gpu)],
-                cwd=self.exe.parent, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                stderr=subprocess.DEVNULL, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
-            self.key = key
+        if not self.proc or self.key != key or (self.queues and self.proc.poll() is not None):
+            self._launch(model, gpu)
         proc = self.proc
         done = threading.Event()
         start = last = last_report = time.monotonic()
@@ -168,7 +195,7 @@ class VulkanWorker:
         watcher = threading.Thread(target=watch, daemon=True)
         watcher.start()
         try:
-            if cold:
+            if not self.queues:
                 magic, self.queues = _STATUS.unpack(proc.stdout.read(_STATUS.size))
                 if magic != 0x52444630 or not self.queues:
                     raise WorkerFailure("Worker initialization failed.")

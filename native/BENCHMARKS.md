@@ -1,5 +1,55 @@
 # RiftDesk performance and verification
 
+## 0.8.5 Test 4 · Adaptive anti-warp
+
+The private Test 4 build enables Adaptive anti-warp on the standard RIFE 4.26 Vulkan 2× path. The baseline is the unmodified private Test 3 executable. Both use the same model, Vulkan worker, source and FFmpeg. The test calls each extracted bundle's own Python runtime and desktop export pipeline. Timing covers staging through the finished MP4. Preview, first-launch extraction and verification are outside the timer. The benchmark sets both builds to one inference lane because available system memory varied enough to change the automatic lane count.
+
+### Was the predicted motion more accurate?
+
+The [reproducible fixture](../tests/benchmark_anti_warp.py) draws four 1080p animation scenes at 24 FPS. The apps receive only every other frame at 12 FPS. Each export contains 32 original frames, 28 scored midpoints, three transitions and a final hold. The table gives the mean absolute RGB channel error on a 0–255 scale against the withheld frames. Lower is better.
+
+| Scene | Test 3 | Test 4 | Improved midpoints |
+|---|---:|---:|---:|
+| Fast line art | 0.382533 | 0 | 7/7 |
+| Camera pan | 1.984984 | 0 | 7/7 |
+| Motion over texture | 1.019966 | 0.917602 | 7/7 |
+| Crossing objects | 1.285182 | 0.968859 | 7/7 |
+| Overall | 1.168166 | 0.471615 | 28/28 |
+
+Mean error fell by 59.6% on this fixture. The number of individual channel errors of at least 32 fell from 1,765,821 to 661,754. All 32 original frames matched the source exactly. The transitions and final hold matched Test 3. All 112 sampled colors across the generated frames matched their references. Disabling anti-warp reproduced the Test 3 animation MP4 byte for byte.
+
+The compressed version used limited-range BT.709 4:2:0 H.264 at CRF 16. All 32 original YUV frames matched the compressed source. Color tags, 112 flat color samples, transitions and the final hold agreed with Test 3. Compared with the known drawings converted to YUV, mean absolute luma error fell by 10.2% and the two chroma errors fell by 1.5% and 3.2%. Separate moving test patterns with limited BT.709, full SMPTE 170M and unspecified color tags also preserved the sampled colors.
+
+These tests favor rigid motion and high-contrast artwork. Per-frame error can improve while individual pixels get worse. A different clip may receive no corrections, or an incorrect motion estimate can introduce a new artifact.
+
+### How long did the 1080p exports take?
+
+| Input | Test 3 | Test 4 |
+|---|---:|---:|
+| RGB animation, Test 3 first | 15.03 s | 13.92 s |
+| RGB animation, Test 4 first | 12.72 s | 12.95 s |
+| RGB animation mean | 13.88 s | 13.43 s |
+| Compressed animation, Test 4 first | 12.35 s | 12.79 s |
+| Crowd Run, Test 4 first | 52.35 s | 58.47 s |
+
+The two RGB pairs reversed order. The compressed clip ran once per build. Variation between trials is comparable to the small timing differences. The adaptive step adds CPU work and offers no guaranteed speed improvement.
+
+The ten-second Crowd Run clip ran once per build at 12 → 24 FPS on the Ryzen 5 7530U with integrated Radeon graphics. The detector checked 119 moving pairs and made no changes. The two 240-frame MP4 files, including audio, were byte-identical. Test 4 took 6.12 seconds longer in this pair. Separate automatic-resource runs selected different GPU lane counts and were excluded from timing. Their decoded frames and audio also matched.
+
+## 0.8.5 private test · RIFE 4.26 Vulkan
+
+Windows on a Ryzen 5 7530U with integrated Radeon graphics. Each trial used a fresh app process with its own packaged Python, tools, model and worker from the private EXE. Timing includes local staging, probing, decoding, interpolation and MP4 encoding. App extraction, live preview and verification were outside the timer. The input was the ten-second Crowd Run fixture documented below, at 1920 × 1080, 12 → 24 FPS with Match source and audio enabled.
+
+| Trial order | Test 2 | Test 3 |
+|---|---:|---:|
+| Test 3 first | 57.61 s | 56.63 s |
+| Test 2 first | 63.27 s | 49.51 s |
+| Mean | 60.44 s | 53.07 s |
+
+Test 3 used 12.2% less time on average across these two pairs. Both builds used two GPU inference lanes throughout the table. Timing varied with system load. Earlier development trials with the Vulkan and export optimizations averaged 49.90 s versus 60.65 s for Test 2. Those trials preceded the final CPU buffering changes and are separate from the packaged results. In a separate low-memory run the prototype switched to one lane and took 111.47 s. That run had 3,934 MiB of available RAM and is outside this two-lane comparison.
+
+All four packaged exports had identical MP4 bytes, including audio and color metadata. The decoded comparison verified the 120 source-aligned YUV frames against the input and all 240 frames against Test 2. Separate limited BT.709, full SMPTE 170M and untagged tests preserved the original frames in both export and comparison playback. Four static color patches per clip showed zero RGB channel change at the sample points across five generated frames each. These are observations on one GPU and driver.
+
 ## 0.8.2 · Ten-second 1080p exports
 
 | Input | Rate | Frames | RiftDesk 0.8.2 | Flowframes classic | Less time |

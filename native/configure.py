@@ -26,11 +26,15 @@ param=Path(sys.argv[2]).read_bytes()
 (base/'residual_graph.h').write_text('static const char graph[]=R"model('+fuse(param)+')model";')
 (base/'residual.h').write_text((here/'residual.h').read_text())
 (base/'refine.h').write_text((here/'refine.h').read_text())
-code='#include "residual.h"\n#include "refine.h"\n'+(rife/'rife.cpp').read_text()
+(base/'flow_update.h').write_text((here/'flow_update.h').read_text())
+(base/'final_blend.h').write_text((here/'final_blend.h').read_text())
+code='#include "residual.h"\n#include "refine.h"\n#include "flow_update.h"\n#include "final_blend.h"\n'+(rife/'rife.cpp').read_text()
 code=code.replace('    flownet.register_custom_layer("rife.Warp", Warp_layer_creator);',
                   '    flownet.register_custom_layer("rife.Warp", Warp_layer_creator);\n'
                   '    flownet.register_custom_layer("Residual", Residual_layer_creator);\n'
-                  '    flownet.register_custom_layer("RefineInput", RefineInput_layer_creator);')
+                  '    flownet.register_custom_layer("RefineInput", RefineInput_layer_creator);\n'
+                  '    flownet.register_custom_layer("FlowUpdate", FlowUpdate_layer_creator);\n'
+                  '    flownet.register_custom_layer("FinalBlend", FinalBlend_layer_creator);')
 code=code.replace('L"%s/%s.', 'L"%ls/%ls.').replace('specializations[0].i = 1;', 'specializations[0].i = 0;') # WIC RGB24
 code=code.replace('net.load_param(fp);','if (!fp || net.load_param_mem(graph)) abort();').replace('net.load_model(fp);','if (!fp || net.load_model(fp)) abort();')
 (base/'rife.cpp').write_text(code)

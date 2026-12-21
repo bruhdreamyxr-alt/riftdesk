@@ -43,6 +43,8 @@ def render(folder, worker, serial):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("bin", type=Path)
+    parser.add_argument("--reference-bin", type=Path,
+                        help="Also compare every raw RGB byte and prediction count with an older worker")
     args = parser.parse_args()
     worker = args.bin.resolve() / "vulkan426/rift-vulkan.exe"
     with tempfile.TemporaryDirectory() as tmp:
@@ -55,6 +57,11 @@ def main():
         if render(folder, worker, False) != reference:
             raise RuntimeError("Automatic and serial output differ")
         print("Serial and automatic output matched for 53 frames.", reference)
+        if args.reference_bin:
+            baseline = args.reference_bin.resolve() / "vulkan426/rift-vulkan.exe"
+            if render(folder, baseline, True) != reference:
+                raise RuntimeError("Output differs from the reference worker")
+            print("Reference worker matched for all 53 frames.")
 
 
 if __name__ == "__main__":

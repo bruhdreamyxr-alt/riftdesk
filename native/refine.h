@@ -51,9 +51,12 @@ void gatherPixel(ivec2 xy, out vec4 channels[7]) {
     channels[0]=vec4(l,r.x);
     channels[1]=vec4(r.yz,a.xy);
     channels[2]=vec4(a.zw,b.xy);
-    channels[3]=vec4(b.zw,timestep[i],prev[i+4*p.stride]);
-    channels[4]=vec4(prev[i+5*p.stride],prev[i+6*p.stride],prev[i+7*p.stride],prev[i+8*p.stride]);
-    channels[5]=vec4(prev[i+9*p.stride],prev[i+10*p.stride],prev[i+11*p.stride],prev[i+12*p.stride]);
+    int spacing=max(1,scale/2);
+    int j=(xy.y/spacing)*(p.w/spacing)+xy.x/spacing;
+    int plane=p.stride/(spacing*spacing);
+    channels[3]=vec4(b.zw,timestep[i],prev[j]);
+    channels[4]=vec4(prev[j+1*plane],prev[j+2*plane],prev[j+3*plane],prev[j+4*plane]);
+    channels[5]=vec4(prev[j+5*plane],prev[j+6*plane],prev[j+7*plane],prev[j+8*plane]);
     channels[6]=motion;
 }
 void main() {
@@ -108,13 +111,15 @@ public:
     int forward(const std::vector<VkMat>& inputs,std::vector<VkMat>& outputs,
                 VkCompute& cmd,const Option& opt) const override {
         static constexpr int packs[]={1,1,4,4,1,1,4};
-        static constexpr int channels[]={3,3,1,1,1,13,1};
+        static constexpr int channels[]={3,3,1,1,1,9,1};
         if (inputs.size()!=7 || outputs.size()!=1) return -1;
         const auto& a=inputs[0];
         if (a.w%scale || a.h%scale) return -1;
         for (int i=0;i<7;++i) {
             const auto& b=inputs[i];
-            if (b.w!=a.w || b.h!=a.h || b.cstep!=a.cstep || b.c!=channels[i]
+            int spacing=i==5 && scale>2 ? scale/2 : 1;
+            if (b.w*spacing!=a.w || b.h*spacing!=a.h || b.cstep*spacing*spacing!=a.cstep
+                || b.c!=channels[i]
                 || b.elempack!=packs[i] || b.elemsize!=2u*packs[i]) return -1;
         }
         auto& out=outputs[0];

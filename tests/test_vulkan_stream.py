@@ -2,6 +2,7 @@ import io
 from pathlib import Path
 import struct
 import sys
+import tempfile
 import threading
 import unittest
 from unittest.mock import patch
@@ -56,6 +57,77 @@ class VulkanStreamTests(unittest.TestCase):
             finally:
                 worker.close()
         self.assertTrue(proc.killed)
+
+    def test_prestart_defers_handshake_and_keeps_a_warm_worker(self):
+        pixels = bytes(range(48))
+        reply = pixels + struct.pack('<II', 0x52444631, 1)
+        proc = Process(struct.pack('<II', 0x52444630, 2) + reply * 2)
+        worker = stream.VulkanWorker('.')
+        self.addCleanup(worker.close)
+        with patch.object(worker, '_eligible', return_value=True), \
+                patch.object(stream.subprocess, 'Popen', return_value=proc) as launch:
+            worker.prestart(Path('m'), 0)
+            launch.assert_called_once()
+            self.assertEqual(proc.stdin.tell(), 0)
+            self.assertEqual(proc.stdout.tell(), 0)
+            self.assertEqual(b''.join(self.run_frames(worker)), pixels)
+            worker.discard_pending()
+            worker.prestart(Path('m'), 0)
+            self.assertEqual(b''.join(self.run_frames(worker)), pixels)
+            launch.assert_called_once()
+            self.assertFalse(proc.killed)
+
+    def test_prestart_bad_handshake_cannot_publish(self):
+        proc = Process(struct.pack('<II', 0x52444630, 0))
+        worker = stream.VulkanWorker('.')
+        self.addCleanup(worker.close)
+        with patch.object(worker, '_eligible', return_value=True), \
+                patch.object(stream.subprocess, 'Popen', return_value=proc):
+            worker.prestart(Path('m'), 0)
+            with self.assertRaises(stream.WorkerFailure):
+                self.run_frames(worker)
+            self.assertTrue(proc.killed)
+            self.assertIsNone(worker.proc)
+
+    def test_prestart_refuses_unsupported_models_and_tolerates_launch_failure(self):
+        worker = stream.VulkanWorker('.')
+        self.addCleanup(worker.close)
+        with patch.object(stream.subprocess, 'Popen', side_effect=OSError) as launch:
+            with patch.object(worker, '_eligible', return_value=False):
+                worker.prestart(Path('m'), 0)
+            launch.assert_not_called()
+            with patch.object(worker, '_eligible', return_value=True):
+                worker.prestart(Path('m'), 0)
+            launch.assert_called_once()
+            self.assertFalse(worker.disabled)
+            self.assertIsNone(worker.proc)
+
+    def test_decode_abort_discards_startup_and_respects_resource_headroom(self):
+        import app
+        host = app.App.__new__(app.App)
+        host.lock = threading.RLock()
+        host.ffprobe, host.ffmpeg = 'probe', 'decode'
+        host.model426 = Path('m')
+        host.native = stream.VulkanWorker('.')
+        self.addCleanup(host.native.close)
+        info = dict(fps='24', width=1920, height=1080)
+        for cpus, mib, launched in ((4, 3072, True), (4, 2048, False), (4, None, False), (2, 8192, False)):
+            with self.subTest(cpus=cpus, mib=mib), tempfile.TemporaryDirectory() as tmp:
+                job = app.Job('video.mp4', 'v426', 2, 'match source', 0, True, Path(tmp))
+                proc = Process(b'')
+                def interrupt(*args):
+                    self.assertEqual(host.native.proc is proc, launched)
+                    raise InterruptedError
+                with patch.object(app, 'probe', return_value=info), \
+                        patch.object(app, 'system_resources', return_value=(cpus, mib)), \
+                        patch.object(app, 'decode', side_effect=interrupt), \
+                        patch.object(host.native, '_eligible', return_value=True), \
+                        patch.object(stream.subprocess, 'Popen', return_value=proc) as launch:
+                    host.perform(job)
+                    self.assertEqual(job.status, 'cancelled')
+                    self.assertEqual(launch.called, launched)
+                    self.assertEqual(proc.killed, launched)
+                    self.assertIsNone(host.native.proc)
 
     def test_prediction_reuse_budget_counts_unique_frames(self):
         size = 1920 * 1080 * 3

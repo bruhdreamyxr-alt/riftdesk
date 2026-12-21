@@ -179,13 +179,14 @@ internal static class Standalone
         // Start large models first. On a warm launch no thread opens the ZIP.
         // Each worker has an independent reader because ZipArchive shares its seek position.
         files.Sort((a, b) => b.Size.CompareTo(a.Size));
+        var previous = new Lazy<string[]>(() => PreviousBuilds(root));
         var lastRefresh = Stopwatch.StartNew();
         var options = new ParallelOptions { MaxDegreeOfParallelism = Math.Min(4, Environment.ProcessorCount) };
         using (var readers = new ThreadLocal<ZipArchive>(() =>
                 new ZipArchive(File.OpenRead(Self.Location), ZipArchiveMode.Read), true)) {
             try {
                 Parallel.ForEach(files, options, file => {
-                    if (!Matches(file.Target, file.Size, file.Expected)) RestoreAsset(file, readers.Value);
+                    if (!Matches(file.Target, file.Size, file.Expected)) RestoreAsset(file, readers, previous);
                     lock (lastRefresh) {
                         done += file.Size;
                         if (report != null && lastRefresh.ElapsedMilliseconds >= 50) {
@@ -203,15 +204,68 @@ internal static class Standalone
         if (done != total) throw new InvalidDataException("Incomplete app package.");
     }
 
-    static void RestoreAsset(Asset file, ZipArchive archive) {
-        var entry = archive.GetEntry(file.Name);
-        if (entry == null || entry.Length != file.Size) throw new InvalidDataException(file.Name);
+    // Only look for previous builds when a large dependency needs restoring.
+    // An absent or inaccessible cache is never required for a fresh install.
+    static string[] PreviousBuilds(string root) {
+        var candidates = new List<DirectoryInfo>();
+        try {
+            var parent = Directory.GetParent(root);
+            int inspected = 0;
+            foreach (var item in parent.EnumerateDirectories()) {
+                if (++inspected > 32) break;
+                if (item.Name.Length != 16 || item.FullName.Equals(root, StringComparison.OrdinalIgnoreCase)
+                    || (item.Attributes & FileAttributes.ReparsePoint) != 0) continue;
+                if (Array.TrueForAll(item.Name.ToCharArray(), Uri.IsHexDigit)) candidates.Add(item);
+            }
+            candidates.Sort((a, b) => b.LastWriteTimeUtc.CompareTo(a.LastWriteTimeUtc));
+        } catch (IOException) { return new string[0]; }
+          catch (UnauthorizedAccessException) { return new string[0]; }
+        var paths = new string[Math.Min(2, candidates.Count)];
+        for (int i = 0; i < paths.Length; i++) paths[i] = candidates[i].FullName;
+        return paths;
+    }
+
+    static bool CopyPrevious(Asset file, string root, string tmp) {
+        try {
+            // Walk from the trusted Builds directory down, rejecting links before
+            // touching their children. Copy just the data into an independent file.
+            string source = root;
+            if ((File.GetAttributes(source) & FileAttributes.ReparsePoint) != 0) return false;
+            foreach (string part in file.Name.Split('/')) {
+                source = Path.Combine(source, part);
+                if ((File.GetAttributes(source) & FileAttributes.ReparsePoint) != 0) return false;
+            }
+            using (var input = File.OpenRead(source)) {
+                if (input.Length != file.Size) return false;
+                using (var output = new FileStream(tmp, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+                    input.CopyTo(output, 262144);
+            }
+            // Trust only the new EXE's embedded inventory, never the old cache.
+            return Matches(tmp, file.Size, file.Expected);
+        } catch (IOException) { return false; }
+          catch (UnauthorizedAccessException) { return false; }
+    }
+
+    static void RestoreAsset(Asset file, ThreadLocal<ZipArchive> readers, Lazy<string[]> previous) {
         Directory.CreateDirectory(Path.GetDirectoryName(file.Target));
         string tmp = file.Target + "." + Guid.NewGuid().ToString("N") + ".part";
         try {
-            using (var output = new FileStream(tmp, FileMode.CreateNew, FileAccess.Write, FileShare.None))
-            using (var src = entry.Open()) src.CopyTo(output, 262144);
-            if (!Matches(tmp, file.Size, file.Expected)) throw new InvalidDataException("Damaged asset: " + file.Name);
+            bool copied = false;
+            if (file.Size >= 1048576 && (file.Name.StartsWith("bin/", StringComparison.Ordinal)
+                    || file.Name.StartsWith("models/", StringComparison.Ordinal)
+                    || file.Name.StartsWith("Practical-RIFE/", StringComparison.Ordinal))) {
+                foreach (var path in previous.Value) {
+                    if (CopyPrevious(file, path, tmp)) { copied = true; break; }
+                    if (File.Exists(tmp)) File.Delete(tmp);
+                }
+            }
+            if (!copied) {
+                var entry = readers.Value.GetEntry(file.Name);
+                if (entry == null || entry.Length != file.Size) throw new InvalidDataException(file.Name);
+                using (var output = new FileStream(tmp, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+                using (var src = entry.Open()) src.CopyTo(output, 262144);
+                if (!Matches(tmp, file.Size, file.Expected)) throw new InvalidDataException("Damaged asset: " + file.Name);
+            }
             if (File.Exists(file.Target)) File.Replace(tmp, file.Target, null);
             else File.Move(tmp, file.Target);
         } finally { if (File.Exists(tmp)) File.Delete(tmp); }
@@ -221,6 +275,9 @@ internal static class Standalone
     // keeps launcher text crisp without altering the bundled Python process.
     [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
     [DllImport("user32.dll")] static extern bool SetProcessDPIAware();
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    [DllImport("shell32.dll", CharSet=CharSet.Unicode, ExactSpelling=true)]
+    static extern int SetCurrentProcessExplicitAppUserModelID(string id);
     [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
     [DllImport("dwmapi.dll")] static extern int DwmSetWindowAttribute(
         IntPtr hwnd, int attribute, ref int value, int size);
@@ -373,6 +430,7 @@ internal static class Standalone
     static Process PrepareAndOpen(string root, string build, bool install, bool update, ProcessStartInfo start) {
         using (var dialog = new LauncherWindow("RiftDesk", 484, 165)) {
             dialog.ControlBox = false;
+            dialog.ShowInTaskbar = false;
             dialog.Heading(install ? "Installing RiftDesk" : "Opening RiftDesk", "Preparing local files");
             var track = new Panel { Left = dialog.Px(28), Top = dialog.Px(96), Width = dialog.Px(428),
                 Height = dialog.Px(6), BackColor = Edge };
@@ -431,13 +489,25 @@ internal static class Standalone
     [STAThread]
     static int Main(string[] args) {
         bool portable = Array.IndexOf(args, "--portable") >= 0;
+#if PRIVATE_TEST
+        portable = true;
+#endif
         bool postUpdate = Array.IndexOf(args, "--post-update") >= 0;
         args = Array.FindAll(args, a => a != "--portable" && a != "--post-update");
         bool verify = args.Length > 0 && args[0] == "--verify-bundle";
         bool check = verify || Array.IndexOf(args,"--smoke-test") >= 0 ||
                      Array.IndexOf(args,"--smoke-ui") >= 0 || Array.IndexOf(args,"--launcher-self-test") >= 0;
         try {
-            if (!check) SetProcessDPIAware();
+            // Match the ID Windows assigns to our existing Start shortcut. The
+            // changing build path of pythonw.exe must never become the app ID.
+            string appId = Installed.Length <= 128 ? Installed : "RiftDesk.Desktop";
+            if (!check) {
+                SetProcessDPIAware();
+                if (SetCurrentProcessExplicitAppUserModelID(appId) < 0) {
+                    appId = "RiftDesk.Desktop";
+                    SetCurrentProcessExplicitAppUserModelID(appId);
+                }
+            }
             Application.EnableVisualStyles();
             string build;
             using (var table = Self.GetManifestResourceStream("Files")) build = Hash(table).Substring(0,16);
@@ -470,6 +540,12 @@ internal static class Standalone
             start.EnvironmentVariables["TK_LIBRARY"] = Path.Combine(runtime,"tcl","tk8.6");
             start.EnvironmentVariables["PATH"] = Path.Combine(root,"bin") + ";" + Environment.SystemDirectory;
             start.EnvironmentVariables["RIFTDESK_PORTABLE_EXE"] = install ? Installed : Self.Location;
+            start.EnvironmentVariables["RIFTDESK_APP_ID"] = appId;
+#if PRIVATE_TEST
+            start.EnvironmentVariables["RIFTDESK_TEST_BUILD"] = "1";
+#else
+            start.EnvironmentVariables.Remove("RIFTDESK_TEST_BUILD");
+#endif
             start.Arguments = "-I -B -X utf8 " + Quote(Path.Combine(root, verify ? "verify_bundle.py" : "RiftDesk.pyw"));
             for (int i = verify ? 1 : 0; i < args.Length; ++i) start.Arguments += " " + Quote(args[i]);
             using (var child = check ? Process.Start(start) :

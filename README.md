@@ -4,13 +4,24 @@
 
 **One EXE is enough.** Double-click it and choose **Install RiftDesk** to install for your Windows account or **Run portable** to run portable. Drop a video into **Source** or select **Try sample** for a two-second motion study. The first launch verifies and unpacks the included files into a per-user cache. Rendering works offline with a compatible Vulkan GPU and driver. No Python, FFmpeg, GitHub CLI or separate model installation is required.
 
-- **Nine Vulkan models** from RIFE 4.22 through 4.26, including standard, Lite, Heavy and Large variants. RIFE 4.26 is selected by default.
+- **Seven Vulkan models** from RIFE 4.23 through 4.26, including standard, Lite, Heavy and Large variants. RIFE 4.26 is selected by default.
 - **VapourSynth RIFE and DAIN** with their native tools, plugins and weights.
 - **Preview 3 s** to compare motion, protect cuts, and step through a result.
 - **Custom FPS** or up to 16× interpolation, capped at 480 FPS and 60,000 output frames.
-- **Match source** color and lossless encoding by default. Switch to Fast, Balanced or High for smaller MP4 files and wider playback support.
+- **Match source** color and lossless encoding by default. Untagged raw 24-bit RGB AVI stays in RGB AVI for editing. Choose **Compatible MP4** for smaller files and wider playback support.
 
 NVIDIA cards also work with Vulkan. The EXE includes the Practical-RIFE 4.26 checkpoint. The separate **[CUDA runtime](CUDA-SETUP.md)** is optional and used by both optional NVIDIA backends.
+
+## New in 0.8.5
+
+- **After Effects color fix.** Reopen the original uncompressed 24-bit RGB AVI and select **Match source**. Untagged footage stays in RGB AVI to avoid a shift in brightness and saturation on import. See [matching source colors](START-HERE.md#matching-source-colors) for file sizes and format limits.
+- **Compatible MP4** uses H.264 High 4:2:0 for players that reject High 4:4:4. It uses lossy compression. **RGB AVI** provides uncompressed 8-bit RGB for editing.
+- **Adaptive anti-warp** can stabilize some rigid motion and stationary background edges with standard RIFE 4.26 Vulkan at 2×. Check complex motion in Preview.
+
+- **AI model** lists the newest versions first, with all 4.26 options together and Vulkan selected by default. This build removes the 4.22 models.
+- **Live preview** shows recent frames in the workspace during a render. Minimizing the app or selecting another source stops preview sampling. The encoder always receives the full frames.
+- **Match source** keeps the original chroma placement for supported SDR 4:2:0 clips. Preview and export use the same RGB conversion on these clips.
+- **Startup** reuses unchanged large models and tools from a previous local build after verification. Updates still download the complete EXE.
 
 ## New in 0.8.4
 
@@ -20,8 +31,8 @@ NVIDIA cards also work with Vulkan. The EXE includes the Practical-RIFE 4.26 che
 
 ## New in 0.8.3
 
-- **Match source** keeps original frames in their source YUV format for supported SDR videos. It encodes generated frames with the same range, matrix and chroma sampling. RGB and unsupported formats use Lossless RGB. See [matching source colors](START-HERE.md#matching-source-colors).
-- **Smaller download.** The EXE includes 4.22, 4.22 Lite, 4.23, 4.24, 4.25, 4.25 Lite, 4.25 Heavy, 4.26 and 4.26 Large. The older Vulkan renderer and models have been removed.
+- **Match source** keeps original frames in their source YUV format for supported SDR videos. It encodes generated frames with the same range, matrix and chroma sampling. Other RGB and unsupported formats use Lossless RGB. See [matching source colors](START-HERE.md#matching-source-colors).
+- **Smaller download.** This release removed the older Vulkan renderer and models.
 - Update through **Setup → Check for updates**. If your editor has an older export, render again with **Match source** and import the new file.
 
 ## New in 0.8.2
@@ -38,7 +49,7 @@ NVIDIA cards also work with Vulkan. The EXE includes the Practical-RIFE 4.26 che
 
 - **Redesigned workspace.** Drop videos onto the window, see the source frame and adjust the model, frame rate and quality alongside it. The live monitor appears during renders. A single clip stays loaded after export.
 - **Compare motion.** Play the source and interpolated video in sync, scrub the timeline or step through individual frames. Select **Try sample** to test the new 12 FPS orbit animation.
-- **Settings and setup.** Choose a GPU, audio and scene-cut options in **Settings**. Open **Setup** to check local tools and install updates.
+- **Settings and setup.** Choose a GPU in **Settings**. Use **Keep audio** and **Protect scene cuts** in the render panel. Open **Setup** to check local tools and updates.
 - **CPU and GPU overlap.** RIFE 4.26 Vulkan can prepare the next input frame and send finished RGB frames to FFmpeg while the GPU interpolates. It uses bounded buffers and checks available memory before enabling this work. Speed varies by clip and hardware.
 
 To upgrade from 0.8.0 or later, open **Setup → Check for updates**. Users on 0.7.1 or earlier can download the latest EXE directly.

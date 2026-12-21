@@ -126,7 +126,7 @@ class DisplayTests:
                          f"No new job at stage {status}")
 
     def layout(self, legacy_only=False):
-        targets = ("pick", "go") if legacy_only else ("pick", "go", "inline_model", "dest")
+        targets = ("pick", "go") if legacy_only else ("pick", "go", "inline_model", "anti_warp_toggle", "dest")
         previous = self.root.tk.call("tk", "scaling")
         for scale in (1.25, 1.75):  # minimal vs larger font layout pressure; not Windows DPI certification.
             self.root.tk.call("tk", "scaling", scale)
@@ -149,15 +149,54 @@ class DisplayTests:
         self.root.tk.call("tk", "scaling", previous)
         print("Native geometry: key controls fully visible across window sizes and Tk scales")
 
+    def settings_workflow(self):
+        ui = self.ui
+        ui.settings_button.invoke()
+        ui.setup_button.invoke()
+        if "--offscreen" in sys.argv:
+            ui.advanced_window.attributes("-alpha", 0.0)
+            ui.setup_window.attributes("-alpha", 0.0)
+        self.root.update()
+        assert ui.advanced_window.winfo_ismapped() and ui.setup_window.winfo_ismapped()
+        assert ui.gpu_box.winfo_ismapped() and ui.update_button.winfo_ismapped()
+
+        def controls(parent):
+            for child in parent.winfo_children():
+                yield child
+                yield from controls(child)
+
+        widgets = list(controls(self.root))
+        for variable in (ui.model, ui.preset, ui.audio, ui.protect_cuts, ui.gpu, ui.anti_warp):
+            bound = [w for w in widgets if w.winfo_class() in ("TCombobox", "TCheckbutton")
+                     and str(w.cget("variable" if w.winfo_class() == "TCheckbutton" else "textvariable"))
+                     == str(variable)]
+            assert len(bound) == 1, bound
+        assert ui.demo.winfo_ismapped()
+        assert not any(w.winfo_class() == "TButton" and w.cget("text").strip() in
+                       ("Sample clip", "Tools and setup", "Change") for w in widgets)
+        ui.gpu_box.set("3")
+        ui.gpu_box.event_generate("<<ComboboxSelected>>")
+        assert ui.render_options()[3] == 3 and "3" in ui.device_label.cget("text")
+        ui.gpu_box.set("Auto")
+        assert ui.render_options()[3] is None
+        folder = (self.app.output / "new export folder").resolve()
+        folder.mkdir()
+        with patch.object(desktop.filedialog, "askdirectory", return_value=str(folder)) as choose:
+            ui.dest.invoke()
+            choose.assert_called_once()
+        assert self.app.output == folder and ui.path_label.get() == str(folder)
+        with patch.object(desktop, "open_path") as open_folder:
+            ui.open_folder.invoke()
+            open_folder.assert_called_once_with(folder)
+        ui.setup_window.destroy()
+        ui.advanced_window.destroy()
+        print("One control per render setting, GPU selection, setup and output folder passed")
+
     def preview_and_export(self):
         assert self.ui.go.instate(["disabled"])
-        self.ui.advanced()
-        self.root.update()
-        assert self.ui.advanced_window.winfo_ismapped()
-        choices = tuple(self.ui.modelbox.cget("values"))
+        choices = tuple(self.ui.inline_model.cget("values"))
         assert any("VapourSynth" in name for name in choices), choices
         assert any("DAIN" in name for name in choices), choices
-        self.ui.advanced_window.destroy()
         with patch.object(desktop.filedialog, "askopenfilenames", return_value=(str(self.source),)):
             self.button("pick")
         self.spin(lambda: not self.ui.preview_pending and self.ui.preview_results,
@@ -169,8 +208,10 @@ class DisplayTests:
             self.root.update()
             assert self.ui.rate_summary()[1] == [Fraction(24 * f)]
             assert self.ui.rate_output.cget("text") == str(24 * f), f
+            assert self.ui.render_options()[7] == (f == 2)
         self.ui.factor.set("FPS")
         self.ui.target.set("60")
+        assert not self.ui.render_options()[7]
         self.root.update()
         assert self.ui.rate_summary()[1] == [Fraction(60)]
         assert self.ui.compare.instate(["!disabled"])
@@ -185,7 +226,7 @@ class DisplayTests:
         self.button("result_button", click=False)
         self.inside(self.ui.pick)
         assert self.ui.selected == [self.source], "The single source should stay available after export"
-        print("Native Settings and backend list, 24 FPS source, multiplier preview and 48 FPS export passed")
+        print("Native backend list, 24 FPS source, multiplier preview and 48 FPS export passed")
 
     def studio_controls(self):
         """Exercise the visible source, rate selector and inspector as one workflow."""
@@ -468,7 +509,7 @@ def main():
     installed = "--installed-vulkan" in sys.argv
     if not installed and not (sys.platform.startswith("linux") or sys.platform == "darwin"):
         raise SystemExit("Use --installed-vulkan on Windows; the fake CLI requires POSIX.")
-    cases = ("studio", "feedback", "preview-export", "interpolate", "probe", "decode", "encode", "queued", "queue-all",
+    cases = ("studio", "settings", "feedback", "preview-export", "interpolate", "probe", "decode", "encode", "queued", "queue-all",
              "import", "import-parallel")
     selected = sys.argv[sys.argv.index("--case")+1] if "--case" in sys.argv else None
     legacy = "--layout-only" in sys.argv
@@ -510,6 +551,8 @@ def main():
                 tester.layout(legacy_only=legacy)
             elif selected == "studio":
                 tester.studio_controls()
+            elif selected == "settings":
+                tester.settings_workflow()
             elif selected == "feedback":
                 tester.preview_feedback()
             elif selected == "preview-export":
