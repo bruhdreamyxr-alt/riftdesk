@@ -19,18 +19,40 @@ using Microsoft.Win32;
 internal static class Standalone
 {
     static readonly Assembly Self = Assembly.GetExecutingAssembly();
+#if PUBLIC_SETUP
+    const string UninstallKey = @"Software\Microsoft\Windows\CurrentVersion\Uninstall\RiftDeskExternal";
+    const string InstallFolder = @"Programs\RiftDesk External";
+    const string AppDisplay = "RiftDesk (external tools)";
+    const string CacheFolder = "PublicBuilds";
+#else
     const string UninstallKey = @"Software\Microsoft\Windows\CurrentVersion\Uninstall\RiftDesk";
+    const string InstallFolder = @"Programs\RiftDesk";
+    const string AppDisplay = "RiftDesk";
+    const string CacheFolder = "Builds";
+#endif
     static readonly string Local = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
-    static readonly string Installed = Path.Combine(Local, "Programs", "RiftDesk", "RiftDesk.exe");
-    static readonly string Shortcut = Path.Combine(
-        Environment.GetFolderPath(Environment.SpecialFolder.Programs), "RiftDesk.lnk");
+    static readonly string Installed = Path.Combine(Local, InstallFolder, "RiftDesk.exe");
+    static readonly string Shortcut = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Programs), AppDisplay + ".lnk");
 
     static void NoLinks(string path) {
+#if PUBLIC_SETUP
+        string full=Path.GetFullPath(path),root=Path.GetPathRoot(full);
+        if(root.Length!=3 || root[1]!=':' || new DriveInfo(root).DriveType!=DriveType.Fixed)
+            throw new IOException("RiftDesk requires a local fixed drive for its app cache and installation.");
+        string current=root;
+        if((File.GetAttributes(current)&FileAttributes.ReparsePoint)!=0)throw new IOException("Unexpected reparse point.");
+        foreach(string part in full.Substring(root.Length).Split('\\')) {
+            if(String.IsNullOrEmpty(part))continue;
+            current=Path.Combine(current,part);
+            try {if((File.GetAttributes(current)&FileAttributes.ReparsePoint)!=0)throw new IOException("RiftDesk cannot install through a symbolic link or junction.");}
+            catch(FileNotFoundException){break;}catch(DirectoryNotFoundException){break;}
+        }
+#else
         for (; path != null; path = Path.GetDirectoryName(path)) {
-            if ((Directory.Exists(path) || File.Exists(path)) &&
-                    (File.GetAttributes(path) & FileAttributes.ReparsePoint) != 0)
+            if ((Directory.Exists(path) || File.Exists(path)) && (File.GetAttributes(path)&FileAttributes.ReparsePoint)!=0)
                 throw new IOException("RiftDesk cannot install through a symbolic link or junction.");
         }
+#endif
     }
 
     static void Register(string version) {
@@ -46,7 +68,7 @@ internal static class Standalone
             new object[] { Path.GetDirectoryName(Installed) });
         type.InvokeMember("Save", BindingFlags.InvokeMethod, null, link, null);
         using (var key = Registry.CurrentUser.CreateSubKey(UninstallKey)) {
-            key.SetValue("DisplayName", "RiftDesk");
+            key.SetValue("DisplayName", AppDisplay);
             key.SetValue("DisplayVersion", version);
             key.SetValue("InstallLocation", Path.GetDirectoryName(Installed));
             key.SetValue("DisplayIcon", Installed);
@@ -85,7 +107,7 @@ internal static class Standalone
         NoLinks(Shortcut);
         NoLinks(root);
         if (MessageBox.Show("Remove RiftDesk and this version's bundled files?\n\n" +
-                "Close RiftDesk first. Your videos, settings and optional CUDA runtime will be kept.",
+                "Close RiftDesk first. Your videos, settings and separately installed tools will be kept.",
                 "Uninstall RiftDesk", MessageBoxButtons.YesNo, MessageBoxIcon.Question,
                 MessageBoxDefaultButton.Button2) != DialogResult.Yes) return;
         // Only remove files in this build's inventory. Leave user files, other
@@ -110,9 +132,9 @@ internal static class Standalone
         // Windows keeps a running EXE locked. Use the system PowerShell only
         // to remove this fixed per-user launcher once we have exited.
         string command = "Wait-Process -Id " + Process.GetCurrentProcess().Id + " -ErrorAction SilentlyContinue; " +
-            @"$p = Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'Programs\RiftDesk\RiftDesk.exe'; " +
+            @"$p = Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) '" + InstallFolder + @"\RiftDesk.exe'; " +
             @"Remove-Item -LiteralPath $p -ErrorAction Stop; " +
-            @"Remove-Item -LiteralPath 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\RiftDesk' -ErrorAction Stop; " +
+            @"Remove-Item -LiteralPath 'HKCU:\" + UninstallKey + "' -ErrorAction Stop; " +
             @"$d = Split-Path -Parent $p; if (![IO.Directory]::GetFileSystemEntries($d).Length) { [IO.Directory]::Delete($d) }";
         var cleanup = new ProcessStartInfo(Path.Combine(Environment.SystemDirectory, @"WindowsPowerShell\v1.0\powershell.exe"),
             "-NoProfile -NonInteractive -WindowStyle Hidden -Command " + Quote(command)) {
@@ -148,7 +170,7 @@ internal static class Standalone
         if (!File.Exists(file) || new FileInfo(file).Length != size) return false;
         if ((File.GetAttributes(file) & FileAttributes.ReparsePoint) != 0)
             throw new IOException("Unexpected link in the local app cache.");
-        using (var input = File.OpenRead(file)) return Hash(input) == expected;
+        using (var input = new FileStream(file, FileMode.Open, FileAccess.Read, FileShare.Read, 262144, FileOptions.SequentialScan)) return Hash(input) == expected;
     }
 
     sealed class Asset {
@@ -156,18 +178,58 @@ internal static class Standalone
         public long Size;
     }
 
+#if PUBLIC_SETUP
+    static void ValidatePublicCache(string root, List<Asset> files) {
+        var expectedFiles=new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var expectedDirs=new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        expectedDirs.Add(root);
+        foreach(var file in files) {
+            expectedFiles.Add(file.Target);
+            string parent=Path.GetDirectoryName(file.Target);
+            while(parent!=null && parent.StartsWith(root,StringComparison.OrdinalIgnoreCase)) {
+                expectedDirs.Add(parent); if(parent.Equals(root,StringComparison.OrdinalIgnoreCase))break;
+                parent=Path.GetDirectoryName(parent);
+            }
+        }
+        var stack=new Stack<string>();stack.Push(root);
+        while(stack.Count>0) {
+            string folder=stack.Pop();NoLinks(folder);
+            foreach(string entry in Directory.EnumerateFileSystemEntries(folder)) {
+                var attrs=File.GetAttributes(entry);
+                if((attrs & FileAttributes.ReparsePoint)!=0)throw new IOException("Unexpected link in app cache. No files were deleted. Move the affected PublicBuilds cache aside and reopen RiftDesk.");
+                if((attrs & FileAttributes.Directory)!=0) {
+                    if(!expectedDirs.Contains(entry))throw new IOException("Unexpected folder in app cache. No files were deleted. Move the affected PublicBuilds cache aside and reopen RiftDesk.");
+                    stack.Push(entry);
+                } else if(!expectedFiles.Contains(entry))throw new IOException("Unexpected file in app cache. No files were deleted. Move the affected PublicBuilds cache aside and reopen RiftDesk.");
+            }
+        }
+    }
+#endif
+
     static void Restore(string root, Action<int,string> report) {
         Directory.CreateDirectory(root);
         var files = new List<Asset>();
         var directories = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var names = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        long declared=0;
         long total, done = 0;
         using (var reader = new StreamReader(Self.GetManifestResourceStream("Files"))) {
             total = long.Parse(reader.ReadLine());
+#if PUBLIC_SETUP
+            if(total<1 || total>32L*1024*1024)throw new InvalidDataException("Public payload exceeds its limit.");
+#endif
             string line;
             while ((line = reader.ReadLine()) != null) {
                 string[] fields = line.Split('\t');
+                if(fields.Length!=3)throw new InvalidDataException("Invalid package manifest.");
                 string expected = fields[0], name = fields[2];
                 long size = long.Parse(fields[1]);
+                if(size<0 || expected.Length!=64 || !Array.TrueForAll(expected.ToCharArray(),Uri.IsHexDigit) ||
+                    !names.Add(name) || String.IsNullOrEmpty(name) || name.IndexOf('\\')>=0 || name.IndexOf(':')>=0 ||
+                    Array.Exists(name.Split('/'),part=>String.IsNullOrEmpty(part)||part=="."||part==".."))
+                    throw new InvalidDataException("Invalid package manifest entry.");
+                checked {declared+=size;}
+                if(declared>total)throw new InvalidDataException("Invalid package size.");
                 string target = Path.GetFullPath(Path.Combine(root, name));
                 if (!target.StartsWith(root + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase))
                     throw new InvalidDataException("Unexpected package path.");
@@ -176,6 +238,10 @@ internal static class Standalone
                 files.Add(new Asset { Name = name, Target = target, Size = size, Expected = expected });
             }
         }
+        if(declared!=total)throw new InvalidDataException("Incomplete package manifest.");
+#if PUBLIC_SETUP
+        ValidatePublicCache(root,files);
+#endif
         // Start large models first. On a warm launch no thread opens the ZIP.
         // Each worker has an independent reader because ZipArchive shares its seek position.
         files.Sort((a, b) => b.Size.CompareTo(a.Size));
@@ -191,7 +257,7 @@ internal static class Standalone
                         done += file.Size;
                         if (report != null && lastRefresh.ElapsedMilliseconds >= 50) {
                             lastRefresh.Restart();
-                            report((int)(100L * done / total), "Verifying models and tools");
+                            report((int)(100L * done / total), "Verifying local app files");
                         }
                     }
                 });
@@ -202,6 +268,9 @@ internal static class Standalone
             }
         }
         if (done != total) throw new InvalidDataException("Incomplete app package.");
+#if PUBLIC_SETUP
+        ValidatePublicCache(root,files);
+#endif
     }
 
     // Only look for previous builds when a large dependency needs restoring.
@@ -225,6 +294,24 @@ internal static class Standalone
         return paths;
     }
 
+    static bool CopyVerified(Stream input, string tmp, long size, string expected) {
+        if (hashBuffer == null) hashBuffer = new byte[262144];
+        using (var sha = new SHA256Cng())
+        using (var output = new FileStream(tmp, FileMode.CreateNew, FileAccess.Write, FileShare.None)) {
+            long written = 0;
+            int count;
+            while ((count = input.Read(hashBuffer, 0, hashBuffer.Length)) > 0) {
+                written += count;
+                if (written > size) return false;
+                sha.TransformBlock(hashBuffer, 0, count, null, 0);
+                output.Write(hashBuffer, 0, count);
+            }
+            sha.TransformFinalBlock(hashBuffer, 0, 0);
+            output.Flush();
+            return written == size && BitConverter.ToString(sha.Hash).Replace("-", "").ToLowerInvariant() == expected;
+        }
+    }
+
     static bool CopyPrevious(Asset file, string root, string tmp) {
         try {
             // Walk from the trusted Builds directory down, rejecting links before
@@ -235,13 +322,11 @@ internal static class Standalone
                 source = Path.Combine(source, part);
                 if ((File.GetAttributes(source) & FileAttributes.ReparsePoint) != 0) return false;
             }
-            using (var input = File.OpenRead(source)) {
+            using (var input = new FileStream(source, FileMode.Open, FileAccess.Read, FileShare.Read, 262144, FileOptions.SequentialScan)) {
                 if (input.Length != file.Size) return false;
-                using (var output = new FileStream(tmp, FileMode.CreateNew, FileAccess.Write, FileShare.None))
-                    input.CopyTo(output, 262144);
+                // Validate bytes while copying against the embedded SHA-256, never a previous cache stamp.
+                return CopyVerified(input, tmp, file.Size, file.Expected);
             }
-            // Trust only the new EXE's embedded inventory, never the old cache.
-            return Matches(tmp, file.Size, file.Expected);
         } catch (IOException) { return false; }
           catch (UnauthorizedAccessException) { return false; }
     }
@@ -262,9 +347,9 @@ internal static class Standalone
             if (!copied) {
                 var entry = readers.Value.GetEntry(file.Name);
                 if (entry == null || entry.Length != file.Size) throw new InvalidDataException(file.Name);
-                using (var output = new FileStream(tmp, FileMode.CreateNew, FileAccess.Write, FileShare.None))
-                using (var src = entry.Open()) src.CopyTo(output, 262144);
-                if (!Matches(tmp, file.Size, file.Expected)) throw new InvalidDataException("Damaged asset: " + file.Name);
+                using (var src = entry.Open())
+                    if (!CopyVerified(src, tmp, file.Size, file.Expected))
+                        throw new InvalidDataException("Damaged asset: " + file.Name);
             }
             if (File.Exists(file.Target)) File.Replace(tmp, file.Target, null);
             else File.Move(tmp, file.Target);
@@ -384,7 +469,11 @@ internal static class Standalone
                     name.EndsWith("/flownet.bin")) models++;
             }
         }
+#if PUBLIC_SETUP
+        dialog.Heading("RiftDesk", "Frame interpolation  ·  tools set up separately");
+#else
         dialog.Heading("RiftDesk", "Frame interpolation  ·  " + models + " Vulkan models");
+#endif
         dialog.Rule(94);
         dialog.Copy(replacing ? "Existing installation" : "Install for this account",
             25, 111, 351, 27, 17, Primary, true);
@@ -498,9 +587,9 @@ internal static class Standalone
         bool check = verify || Array.IndexOf(args,"--smoke-test") >= 0 ||
                      Array.IndexOf(args,"--smoke-ui") >= 0 || Array.IndexOf(args,"--launcher-self-test") >= 0;
         try {
-            // Match the ID Windows assigns to our existing Start shortcut. The
-            // changing build path of pythonw.exe must never become the app ID.
-            string appId = Installed.Length <= 128 ? Installed : "RiftDesk.Desktop";
+            // Stable identity across installed and portable RiftDesk builds.
+            // The changing build path of pythonw.exe must never become the app ID.
+            string appId = "RiftDesk.Desktop";
             if (!check) {
                 SetProcessDPIAware();
                 if (SetCurrentProcessExplicitAppUserModelID(appId) < 0) {
@@ -511,7 +600,7 @@ internal static class Standalone
             Application.EnableVisualStyles();
             string build;
             using (var table = Self.GetManifestResourceStream("Files")) build = Hash(table).Substring(0,16);
-            string root = Path.Combine(Local, "RiftDesk", "Builds", build);
+            string root = Path.Combine(Local, "RiftDesk", CacheFolder, build);
             bool installed = Self.Location.Equals(Installed, StringComparison.OrdinalIgnoreCase);
             bool install = false;
             if (args.Length == 1 && args[0] == "--uninstall") {
@@ -522,6 +611,18 @@ internal static class Standalone
                 Uninstall(root);
                 return 0;
             }
+#if PUBLIC_SETUP
+            if (verify) throw new IOException("Use --smoke-ui for external-tools launcher acceptance.");
+            string publicPython = null;
+            if (Array.IndexOf(args,"--launcher-self-test") < 0) {
+                publicPython=PublicRuntime.Find();
+                if (publicPython==null) {
+                    if (!check && MessageBox.Show("RiftDesk needs an official signed Python 3.14 x64 installation with Tcl/Tk. Nothing will be installed automatically. Open the Python website?", "Python required",MessageBoxButtons.YesNo,MessageBoxIcon.Information,MessageBoxDefaultButton.Button2)==DialogResult.Yes)
+                        Process.Start(new ProcessStartInfo("https://www.python.org/downloads/windows/"){UseShellExecute=true});
+                    return 2;
+                }
+            }
+#endif
             if (!installed && !portable && !check && !postUpdate) {
                 var choice = Setup();
                 if (choice == DialogResult.Cancel) return 0;
@@ -530,15 +631,24 @@ internal static class Standalone
             if (check) PrepareFiles(root,build,true,false,false,null);
             if (Array.IndexOf(args,"--launcher-self-test") >= 0) return 0;
             string runtime = Path.Combine(root, "runtime");
+#if PUBLIC_SETUP
+            var start = new ProcessStartInfo(publicPython);
+#else
             var start = new ProcessStartInfo(Path.Combine(runtime, "pythonw.exe"));
+#endif
             start.CreateNoWindow = true;
             start.UseShellExecute = false;
             start.WorkingDirectory = root;
             start.EnvironmentVariables.Remove("PYTHONPATH");
             start.EnvironmentVariables.Remove("PYTHONHOME");
+#if PUBLIC_SETUP
+            PublicRuntime.CleanEnvironment(start);
+            start.EnvironmentVariables["RIFTDESK_PUBLIC_SETUP"] = "1";
+#else
             start.EnvironmentVariables["TCL_LIBRARY"] = Path.Combine(runtime,"tcl","tcl8.6");
             start.EnvironmentVariables["TK_LIBRARY"] = Path.Combine(runtime,"tcl","tk8.6");
             start.EnvironmentVariables["PATH"] = Path.Combine(root,"bin") + ";" + Environment.SystemDirectory;
+#endif
             start.EnvironmentVariables["RIFTDESK_PORTABLE_EXE"] = install ? Installed : Self.Location;
             start.EnvironmentVariables["RIFTDESK_APP_ID"] = appId;
 #if PRIVATE_TEST
@@ -546,7 +656,11 @@ internal static class Standalone
 #else
             start.EnvironmentVariables.Remove("RIFTDESK_TEST_BUILD");
 #endif
+#if PUBLIC_SETUP
+            start.Arguments = "-I -S -B -X utf8 " + Quote(Path.Combine(root,"RiftDesk.pyw"));
+#else
             start.Arguments = "-I -B -X utf8 " + Quote(Path.Combine(root, verify ? "verify_bundle.py" : "RiftDesk.pyw"));
+#endif
             for (int i = verify ? 1 : 0; i < args.Length; ++i) start.Arguments += " " + Quote(args[i]);
             using (var child = check ? Process.Start(start) :
                    PrepareAndOpen(root, build, install, postUpdate && installed, start)) {

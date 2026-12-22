@@ -46,6 +46,7 @@ class DisplayTests:
             "--practical", str(base / "disabled"), "--output", str(base / "out"),
             "--scratch", str(base / "scratch"),
         ])
+        self.args.smoke_ui = True  # no user journal, notifications, Discord or scheduled update checks in QA
         self.source, self.exe = source, executable
         self.app = backend.App(self.args)
         self.ui = desktop.Desktop(self.root, self.args, self.app)
@@ -101,6 +102,13 @@ class DisplayTests:
         button = getattr(self.ui, attribute, None)
         if button is None:
             self.fail(f"No {attribute} control")
+        ancestor = button
+        while ancestor is not None:
+            match = next((key for key, page in self.ui.tabs.items() if ancestor is page), None)
+            if match:
+                self.ui.show_workspace(match)
+                break
+            ancestor = ancestor.master
         self.spin(lambda: button.winfo_ismapped() and button.instate(["!disabled"]),
                   f"{attribute} never visible and enabled")
         self.inside(button)
@@ -126,7 +134,7 @@ class DisplayTests:
                          f"No new job at stage {status}")
 
     def layout(self, legacy_only=False):
-        targets = ("pick", "go") if legacy_only else ("pick", "go", "inline_model", "anti_warp_toggle", "dest")
+        targets = ("pick", "go") if legacy_only else ("pick", "go", "inline_model", "anti_warp_toggle")
         previous = self.root.tk.call("tk", "scaling")
         for scale in (1.25, 1.75):  # minimal vs larger font layout pressure; not Windows DPI certification.
             self.root.tk.call("tk", "scaling", scale)
@@ -137,6 +145,8 @@ class DisplayTests:
                 if not legacy_only:
                     assert self.root.winfo_width() <= width + 1, (width, self.root.winfo_width())
                     assert self.root.winfo_height() <= height + 1, (height, self.root.winfo_height())
+                self.ui.show_workspace("Interpolation")
+                self.root.update()
                 for target in targets:
                     control = getattr(self.ui, target)
                     self.inside(control)
@@ -144,20 +154,27 @@ class DisplayTests:
                     for name in ("cancel_active_button","cancel_queue_button","cancel_button","result_button"):
                         action = getattr(self.ui, name)
                         assert action.instate(["disabled"]) and not action.winfo_ismapped(), name
-                    assert self.ui.queue_empty.winfo_ismapped()
                     assert self.ui.viewport.winfo_height() >= 160
+                    self.ui.show_workspace("Render queue")
+                    self.root.update()
+                    assert self.ui.filter_empty.winfo_ismapped()
+                    self.ui.show_workspace("Encoding")
+                    self.root.update()
+                    self.inside(self.ui.dest)
+                    self.ui.show_workspace("Settings")
+                    self.root.update()
+                    self.inside(self.ui.gpu_box)
         self.root.tk.call("tk", "scaling", previous)
         print("Native geometry: key controls fully visible across window sizes and Tk scales")
 
     def settings_workflow(self):
         ui = self.ui
-        ui.settings_button.invoke()
+        ui.advanced()
         ui.setup_button.invoke()
         if "--offscreen" in sys.argv:
-            ui.advanced_window.attributes("-alpha", 0.0)
             ui.setup_window.attributes("-alpha", 0.0)
         self.root.update()
-        assert ui.advanced_window.winfo_ismapped() and ui.setup_window.winfo_ismapped()
+        assert ui.tabs["Settings"].winfo_ismapped() and ui.setup_window.winfo_ismapped()
         assert ui.gpu_box.winfo_ismapped() and ui.update_button.winfo_ismapped()
 
         def controls(parent):
@@ -171,7 +188,7 @@ class DisplayTests:
                      and str(w.cget("variable" if w.winfo_class() == "TCheckbutton" else "textvariable"))
                      == str(variable)]
             assert len(bound) == 1, bound
-        assert ui.demo.winfo_ismapped()
+        assert ui.demo.winfo_manager()
         assert not any(w.winfo_class() == "TButton" and w.cget("text").strip() in
                        ("Sample clip", "Tools and setup", "Change") for w in widgets)
         ui.gpu_box.set("3")
@@ -181,6 +198,7 @@ class DisplayTests:
         assert ui.render_options()[3] is None
         folder = (self.app.output / "new export folder").resolve()
         folder.mkdir()
+        ui.show_workspace("Encoding")
         with patch.object(desktop.filedialog, "askdirectory", return_value=str(folder)) as choose:
             ui.dest.invoke()
             choose.assert_called_once()
@@ -189,14 +207,15 @@ class DisplayTests:
             ui.open_folder.invoke()
             open_folder.assert_called_once_with(folder)
         ui.setup_window.destroy()
-        ui.advanced_window.destroy()
+        ui.show_workspace("Interpolation")
         print("One control per render setting, GPU selection, setup and output folder passed")
 
     def preview_and_export(self):
         assert self.ui.go.instate(["disabled"])
         choices = tuple(self.ui.inline_model.cget("values"))
         assert any("VapourSynth" in name for name in choices), choices
-        assert any("DAIN" in name for name in choices), choices
+        assert not any("DAIN" in name or "4.23" in name or "4.24" in name for name in choices), choices
+        assert choices[0].startswith("RIFE 4.26 · NCNN / Vulkan"), choices
         with patch.object(desktop.filedialog, "askopenfilenames", return_value=(str(self.source),)):
             self.button("pick")
         self.spin(lambda: not self.ui.preview_pending and self.ui.preview_results,

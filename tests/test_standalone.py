@@ -11,7 +11,7 @@ from zipimport import zipimporter
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import app
 import latest
-from launcher.build_standalone import write_stdlib
+from launcher.build_standalone import write_stdlib, assembly_info, APP
 from launcher.stage_release import inventory
 
 
@@ -37,20 +37,31 @@ class PortableTests(unittest.TestCase):
             self.assertEqual(loader.get_source("widget").strip(), "value = 42")
             self.assertTrue(loader.get_filename("cold").endswith(".py"))
 
+    def test_release_version_and_metadata(self):
+        from updates import _version
+        root=Path(__file__).resolve().parents[1]
+        version=(root/"VERSION").read_text().strip()
+        self.assertEqual(_version(version),(1,0,0))
+        info=assembly_info(version)
+        self.assertIn('AssemblyFileVersion("1.0.0.0")',info)
+        self.assertIn('AssemblyInformationalVersion("1.0.0")',info)
+        for invalid in ('1.0','1.0.0-beta','1.0.65535','1.0.0"'):
+            with self.assertRaises(ValueError):assembly_info(invalid)
+        self.assertTrue({'diagnostics.py','recovery.py','storage_guard.py','RELEASE-NOTES-1.0.0.md','THIRD-PARTY-NOTICES.md'}.issubset(APP))
+
     def test_required_assets(self):
         files = inventory()
         self.assertIn("bin/vapoursynth/vspipe.exe", files)
-        self.assertIn("bin/dain/dain-ncnn-vulkan.exe", files)
+        self.assertNotIn("bin/dain/dain-ncnn-vulkan.exe", files)
         self.assertIn("bin/vulkan426/rife-ncnn-vulkan.exe", files)
         self.assertIn("bin/vulkan426/rift-vulkan.exe", files)
         self.assertIn("bin/vulkan426/rift-anti-warp.dll", files)
         self.assertIn("bin/ffmpeg.exe", files)
         self.assertIn("bin/ffprobe.exe", files)
-        self.assertEqual(files["Practical-RIFE/train_log/flownet.pkl"][0], latest._SHA256)
+        self.assertNotIn("Practical-RIFE/train_log/flownet.pkl", files)
         models = [p for p in files if p.startswith("models/rife-v4") and p.endswith("flownet.bin")]
         self.assertNotIn("bin/rife-ncnn-vulkan.exe", files)
         self.assertEqual({p.split("/")[1] for p in models}, {
-            "rife-v4.23", "rife-v4.24",
             "rife-v4.25", "rife-v4.25-lite", "rife-v4.25-heavy", "rife-v4.26-large"})
         for model in models:
             self.assertIn(model[:-3] + "param", files)

@@ -1,8 +1,8 @@
-// Conservative local translations for cel animation. No resampling, colorspace
-// conversion, or synthesis here. The two endpoints must agree on a source patch.
+// Adaptive correction for intermediate RGB frames. Original frames are read-only.
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+#include "ink_motion.h"
 
 typedef unsigned char byte;
 enum { MAX_POINTS = 1600, SEARCH = 256, TILE = 16, HALO = 4, MOTIONS = 4 };
@@ -264,4 +264,112 @@ __declspec(dllexport) int repair_rgb(const byte *a, byte *mid, const byte *b, in
         }
     }
     return changed;
+}
+
+static int ink_slope(const byte *p,int w) {
+    return abs(ink_luma(p-6)-ink_luma(p+6))+abs(ink_luma(p-6*w)-ink_luma(p+6*w));
+}
+static int ink_round(int64_t n,int d) {return (n+(n>=0?d/2:-d/2))/d;}
+
+// Measure endpoint agreement and lost detail over a 57x57 pixel neighborhood.
+// The running sums sample every third pixel, leaving original RGB untouched.
+static int repair_character(const byte *a,byte *mid,const byte *b,
+                            int w,int h,int step,int factor,int dx,int dy) {
+    int sx=ink_round((int64_t)dx*step,factor),sy=ink_round((int64_t)dy*step,factor);
+    int lw=dx>=0?sx:sx-dx,rw=w+(dx<=0?sx:sx-dx);
+    int top=dy>=0?sy:sy-dy,bottom=h+(dy<=0?sy:sy-dy);
+    enum { diam=19, rad=diam/2 };
+    int cw=w/INK_STEP+1,ch=h/INK_STEP+1;
+    int64_t *sum=(int64_t*)calloc(cw*ch*2,sizeof(int64_t));
+    if(!sum) return 0;
+    int changed=0;
+    for(int y=1;y<ch;y++) {
+        int run=0,detail=0;
+        for(int x=1;x<cw;x++) {
+            int u=x*INK_STEP-2,v=y*INK_STEP-2;
+            if(u>lw+1 && u<rw-2 && v>top+1 && v<bottom-2) {
+                int l=3*((v-sy)*w+u-sx),r=l+3*(dy*w+dx);
+                int k=3*(v*w+u);
+                int left=ink_slope(a+l,w),right=ink_slope(b+r,w);
+                int pred=ink_slope(mid+k,w);
+                detail+=(left+right)*4-pred*14;
+                run+=ink_gap(a+l,b+r)<32 && ink_gap(a+l,b+l)>30 && ink_gap(a+r,b+r)>30;
+            }
+            sum[y*cw+x]=sum[(y-1)*cw+x]+run;
+            sum[(y+ch)*cw+x]=sum[(y+ch-1)*cw+x]+detail;
+        }
+    }
+    for(int y=top;y<bottom;y++) {
+        int yy=y/INK_STEP;
+        if(yy<rad || yy+rad+1>=ch) continue;
+        for(int x=lw;x<rw;x++) {
+            int xx=x/INK_STEP;
+            if(xx<rad || xx+rad+1>=cw) continue;
+            int i=(yy-rad)*cw+xx-rad;
+            int votes=sum[i+diam*cw+diam]+sum[i]-sum[i+diam*cw]-sum[i+diam];
+            if(votes<=48) continue;
+            int k=3*(y*w+x),l=k-3*(sy*w+sx),r=l+3*(dy*w+dx);
+            // Only when there is a measurable loss of detail in this area.
+            i+=ch*cw;
+            int loss=(sum[i+diam*cw+diam]-sum[i+diam*cw])-(sum[i+diam]-sum[i]);
+            if(loss<=1200) continue;
+            int weight=(votes-48)*255/62;
+            if(weight>255) weight=255;
+            if(loss<12000) weight=weight*(loss-1200)/10800;
+            // Reject patches where the subject changed pose or became occluded.
+            if(x<lw+6 || x>=rw-6 || y<top+6 || y>=bottom-6) continue;
+            int gap=0;
+            for(int j=-6;j<=6;j+=3) for(int u=-6;u<=6;u+=3) {
+                int off=3*(j*w+u);
+                gap+=ink_gap(a+l+off,b+r+off);
+            }
+            if(gap>=25*90) continue;
+            if(gap>25*38) weight=weight*(25*90-gap)/(25*52);
+            const byte *src=step*2<factor ? a+l : b+r;
+            int edited=0;
+            for(int j=0;j<3;j++) {
+                int value=(weight*src[j]+(255-weight)*mid[k+j]+127)/255;
+                edited|=value!=mid[k+j];
+                mid[k+j]=(byte)value;
+            }
+            changed+=edited;
+        }
+    }
+    free(sum);
+    return changed;
+}
+
+// Reuse the same displacement estimate for every inner frame of one interval.
+__declspec(dllexport) int repair_foreground(const byte *a,byte *const *mids,const byte *b,
+                                          int w,int h,int factor) {
+    if(!a || !mids || !b || (factor!=2 && factor!=4)) return 0;
+    int dx,dy;
+    if(ink_motion(a,b,w,h,&dx,&dy)!=RIGID) return 0;
+    int pixels=0;
+    for(int step=1; step<factor; ++step)
+        if(mids[step-1]) pixels+=repair_character(a,mids[step-1],b,w,h,step,factor,dx,dy);
+    return pixels;
+}
+
+// Rational timestamps from any renderer's exact n:count grid.  The original
+// optimized DLL remains in use for its verified 2x/4x path.  This entry point
+// checks stationary edges at every timestamp, and recovers moving detail only
+// when the endpoint displacement is uniquely supported. Never guess a midpoint.
+__declspec(dllexport) int repair_timed(const byte *a,byte *const *mids,const byte *b,
+                                    int w,int h,const int *steps,int factor,int count) {
+    if(!a || !b || !mids || !steps || w<64 || h<64 || w>4096 || h>4096 ||
+       (int64_t)w*h>2560*1440 || factor<2 || count<1 || count>16) return 0;
+    int dx=0,dy=0;
+    int rigid=ink_motion(a,b,w,h,&dx,&dy)==RIGID;
+    int pixels=0;
+    for(int i=0;i<count;i++) {
+        int step=steps[i];
+        if(!mids[i] || step<=0 || step>=factor) continue;
+        if((int64_t)step*2==factor)
+            pixels+=repair_rgb(a,mids[i],b,w,h);
+        else
+            pixels+=anchor_background(a,mids[i],b,w,h);
+        if(rigid) pixels+=repair_character(a,mids[i],b,w,h,step,factor,dx,dy);
+    }
+    return pixels;
 }

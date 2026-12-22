@@ -1,65 +1,72 @@
-# RiftDesk
+# RiftDesk 1.0
 
-[**Download RiftDesk.exe for Windows x64**](https://github.com/bruhdreamyxr-alt/riftdesk/releases/latest/download/RiftDesk.exe) · [Releases](https://github.com/bruhdreamyxr-alt/riftdesk/releases) · [User guide](START-HERE.md)
+**Frame interpolation with a workflow built for video editing.** Turn lower-frame-rate footage into higher-frame-rate video with local RIFE inference, precise output controls, real motion previews and a dedicated render queue.
 
-**One EXE is enough.** Double-click it and choose **Install RiftDesk** to install for your Windows account or **Run portable** to run portable. Drop a video into **Source** or select **Try sample** for a two-second motion study. The first launch verifies and unpacks the included files into a per-user cache. Rendering works offline with a compatible Vulkan GPU and driver. No Python, FFmpeg, GitHub CLI or separate model installation is required.
+[Download v1.0.0 (Windows)](https://github.com/bruhdreamyxr-alt/riftdesk/releases/download/v1.0.0/RiftDesk-Setup.exe) | [Releases](https://github.com/bruhdreamyxr-alt/riftdesk/releases) · [First-run guide](START-HERE.md) · [What's new in 1.0](RELEASE-NOTES-1.0.0.md) · [Security and third-party notices](THIRD-PARTY-NOTICES.md)
 
-- **Seven Vulkan models** from RIFE 4.23 through 4.26, including standard, Lite, Heavy and Large variants. RIFE 4.26 is selected by default.
-- **VapourSynth RIFE and DAIN** with their native tools, plugins and weights.
-- **Preview 3 s** to compare motion, protect cuts, and step through a result.
-- **Custom FPS** or up to 16× interpolation, capped at 480 FPS and 60,000 output frames.
-- **Match source** color and lossless encoding by default. Untagged raw 24-bit RGB AVI stays in RGB AVI for editing. Choose **Compatible MP4** for smaller files and wider playback support.
+> **Release format:** the public distribution is `RiftDesk-Setup.exe`, a small native Windows launcher with the app's own files. It does not redistribute Python, FFmpeg, upstream RIFE/model binaries, VapourSynth or Microsoft runtime DLLs. The public setup requires an official installed Python and explicitly approved local dependencies. Builds are verified before launch; installer/update publication is handled by the maintainer after review. Full dependency-bundled EXEs are for private local testing only.
 
-NVIDIA cards also work with Vulkan. The EXE includes the Practical-RIFE 4.26 checkpoint. The separate **[CUDA runtime](CUDA-SETUP.md)** is optional and used by both optional NVIDIA backends.
+## The workspace
 
-## New in 0.8.5
+![RiftDesk 1.0 workspace before selecting a source](docs/workspace-1.0.png)
 
-- **After Effects color fix.** Reopen the original uncompressed 24-bit RGB AVI and select **Match source**. Untagged footage stays in RGB AVI to avoid a shift in brightness and saturation on import. See [matching source colors](START-HERE.md#matching-source-colors) for file sizes and format limits.
-- **Compatible MP4** uses H.264 High 4:2:0 for players that reject High 4:4:4. It uses lossy compression. **RGB AVI** provides uncompressed 8-bit RGB for editing.
-- **Adaptive anti-warp** can stabilize some rigid motion and stationary background edges with standard RIFE 4.26 Vulkan at 2×. Check complex motion in Preview.
+| Interpolation | Render queue | Encoding | Settings | Diagnostics |
+| --- | --- | --- | --- | --- |
+| Source preview, model, rate, motion integrity, real test rendering and saved presets | Batch jobs, reordering, pause/resume, retry and interruption recovery | Output format, audio and destination | Appearance, GPU preference, Discord and tool setup | Local tool/GPU status and optional privacy-safe reports |
 
-- **AI model** lists the newest versions first, with all 4.26 options together and Vulkan selected by default. This build removes the 4.22 models.
-- **Live preview** shows recent frames in the workspace during a render. Minimizing the app or selecting another source stops preview sampling. The encoder always receives the full frames.
-- **Match source** keeps the original chroma placement for supported SDR 4:2:0 clips. Preview and export use the same RGB conversion on these clips.
-- **Startup** reuses unchanged large models and tools from a previous local build after verification. Updates still download the complete EXE.
+- **Motion comparison:** render a short silent test sample using the actual selected settings; compare synchronized original and interpolated frames, scrub, step or play. Keep the test render only when you choose Save.
+- **Customizable design:** Obsidian, Midnight and Paper, custom accent colors, responsive layout and keyboard navigation (Alt+1–5).
+- **Output control:** multiplier or custom FPS where supported; source-to-output estimates and up to six queued/importing/active jobs. Preserve supported source color formats with Match source, or choose compatible H.264, Lossless RGB or RGB AVI.
+- **Safer rendering:** storage estimates, 1 GiB per-volume reserve, guarded copies and exports, explicit queue recovery, and no silent overwrite. Interrupted jobs restart from the beginning and restored jobs remain paused.
+- **Notifications:** RiftDesk-branded completion/update alerts without media filenames. Optional Discord Rich Presence is off by default.
 
-## New in 0.8.4
+## Interpolation models
 
-- **Faster startup.** RiftDesk checks bundled files in parallel and ships precompiled Python libraries for the desktop. The opening message stays visible while the workspace loads.
-- **More room for video.** The empty queue takes one line and expands when there's a job. Keep audio and Protect scene cuts remain visible on smaller screens.
-- **Clearer previews.** The first preview starts as soon as the clip is ready. Match source tells you when a clip will use Lossless RGB instead.
+| Model/backend | Role |
+| --- | --- |
+| RIFE 4.26 NCNN / Vulkan | Recommended starting point; optimized native helper path where verified helpers are present |
+| RIFE 4.26 Large NCNN / Vulkan | Larger model variant |
+| RIFE 4.26 NCNN / VapourSynth | Optional externally installed runtime and compatible plugins |
+| RIFE 4.25 NCNN / Vulkan | Alternative model |
+| RIFE 4.25 Heavy NCNN / Vulkan | Larger inference variant |
+| RIFE 4.25 Lite NCNN / Vulkan | Lighter inference variant |
 
-## New in 0.8.3
+The five NCNN model variants are available through the pinned TNTwise provider setup. VapourSynth is optional and requires user-approved externally installed tools. Legacy RIFE 4.23/4.24, DAIN and experimental CUDA/TensorRT options are hidden. GMFSS is not included.
 
-- **Match source** keeps original frames in their source YUV format for supported SDR videos. It encodes generated frames with the same range, matrix and chroma sampling. Other RGB and unsupported formats use Lossless RGB. See [matching source colors](START-HERE.md#matching-source-colors).
-- **Smaller download.** This release removed the older Vulkan renderer and models.
-- Update through **Setup → Check for updates**. If your editor has an older export, render again with **Match source** and import the new file.
+The release includes the three audited native helper binaries with source and license notices. Once verified, they enable optimized standard RIFE 4.26 interpolation, Adaptive anti-warp across the supported models/rates, and Smooth holds on its compatible settings. In a stripped developer/app-only build without those helpers, the app clearly identifies the classic NCNN path and disables unsupported motion switches rather than silently dropping the requested correction. No model can guarantee zero warping or perfectly reconstruct occluded detail.
 
-## New in 0.8.2
+## Getting started (Windows x64)
 
-- **Color preservation.** SDR exports keep supported source primaries and transfer curves. Lossless RGB stores full-range RGB. The comparison viewer converts both sides to RGB before resizing so colors can be compared on the same basis.
-- **Full-resolution interpolation.** The RIFE 4.26 Vulkan worker combines four groups of GPU operations to reduce memory traffic. It keeps the model weights, resolution and intermediate rounding. See the [1080p comparisons](native/BENCHMARKS.md).
-- **HD scratch files.** Lossless PNG compression now uses differences between adjacent rows to reduce temporary storage on detailed footage.
-- **Repeated motion.** RIFE 4.26 Vulkan can reuse exact predictions in memory for loops at 2×, 4×, 8× and 16×. The cache adapts to available RAM and has a 256 MiB ceiling.
-- **Windows updates.** Temporary locks now trigger automatic retries during replacement. For persistent locks, the updater offers **Retry** and **Cancel**. If an older version shows **WinError 5**, close RiftDesk and run the latest installer once. See [updates and removal](START-HERE.md#updates-and-removal).
+1. Install **official CPython 3.14 x64 with Tcl/Tk** from [python.org](https://www.python.org/downloads/windows/) if not present. The launcher checks the installed Python executable/DLL's Authenticode trust, publisher, architecture and version and tests Tk. It does not install Python or elevate privileges.
+2. Download `RiftDesk-Setup.exe` from the official [v1.0.0 release](https://github.com/bruhdreamyxr-alt/riftdesk/releases/tag/v1.0.0). Verify its SHA-256 against the release information. Open it and choose per-user installation or portable mode. Older bundled installations are left in place.
+3. Open **Settings → Manage tools & updates**. Choose **Get media tools** for the pinned [Gyan FFmpeg 8.1.1](https://github.com/GyanD/codexffmpeg/releases/tag/8.1.1) download (about 240.5 MiB), **Get RIFE models** for the pinned [TNTwise 20250112 release](https://github.com/TNTwise/rife-ncnn-vulkan/releases/tag/20250112) selection (about 81.2 MiB), or explicitly select trusted installed FFmpeg tools. Downloads are opt-in, hash-verified, bounded and stored separately from the app cache; no system install or PATH changes.
+4. Choose **Try sample** or add an SDR video. Start with RIFE 4.26, 2x, Auto GPU and Match source. Use Compatible MP4 for everyday playback and smaller files. Check a short sample on difficult motion before starting a full render.
 
-## New in 0.8.1
+![First-run setup with the verified native worker and motion helpers](docs/provider-setup-1.0.png)
 
-![RiftDesk showing a source clip and the new render settings panel](docs/workspace.png)
+5. Optional: install and approve a compatible [VapourSynth](https://www.vapoursynth.com/doc/installation.html) runtime, [IMWRI](https://github.com/vapoursynth/vs-imwri/releases/tag/R2), and [RIFE plugin + weights](https://github.com/styler00dollar/VapourSynth-RIFE-ncnn-Vulkan/releases/tag/r9_mod_v33). See the first-run guide for exact filenames. This external runtime may load native plugins, so only approve an installation you trust.
 
-- **Redesigned workspace.** Drop videos onto the window, see the source frame and adjust the model, frame rate and quality alongside it. The live monitor appears during renders. A single clip stays loaded after export.
-- **Compare motion.** Play the source and interpolated video in sync, scrub the timeline or step through individual frames. Select **Try sample** to test the new 12 FPS orbit animation.
-- **Settings and setup.** Choose a GPU in **Settings**. Use **Keep audio** and **Protect scene cuts** in the render panel. Open **Setup** to check local tools and updates.
-- **CPU and GPU overlap.** RIFE 4.26 Vulkan can prepare the next input frame and send finished RGB frames to FFmpeg while the GPU interpolates. It uses bounded buffers and checks available memory before enabling this work. Speed varies by clip and hardware.
+A Vulkan-capable AMD, Intel or NVIDIA GPU with a current driver is required; hands-on testing has focused on AMD Radeon Graphics, not every device or codec. SDR only; outputs up to 16x source rate, 480 FPS and 60,000 frames. Raw RGB AVI and fallback temporary PNGs can require significant storage.
 
-To upgrade from 0.8.0 or later, open **Setup → Check for updates**. Users on 0.7.1 or earlier can download the latest EXE directly.
+## Security and privacy
 
-## New in 0.8.0
+- The launcher does not execute downloads, install drivers, use bundled credentials, elevate, or search arbitrary PATH entries for Python. It accepts official locally installed Python after cached Authenticode validation and a Tcl/Tk check. This is not live revocation or whole-runtime attestation; keep Python, Windows and GPU drivers current.
+- RiftDesk's managed providers are pinned, fetched over HTTPS, checked against expected hashes and bounded before publication. Unexpected files, links and changed managed providers fail closed. Manually approved external tools are fingerprinted, not audited or sandboxed; they can execute their surrounding runtime/DLLs. Prefer the verified provider option.
+- The app's separate versioned cache verifies all allowed files and refuses unexpected entries. User presets, tools, recovery data and exports stay outside that cache. Nothing automatically removes your media.
+- Source videos are processed locally. Diagnostic reports exclude filenames, paths, media contents and raw error messages. Discord activity is opt-in and limited to rendering status. Public update notifications read anonymous release metadata only; installation is manual via the official release page, never silent execution of a downloaded unsigned EXE.
+- These controls reduce accidental corruption and unsafe dependency selection, not all threats from malware already running as your Windows user. Review external providers and licensing terms before use.
 
-- **Windows installation.** Installed copies appear in Start and Windows Settings → Apps. **Setup → Check for updates** verifies the next full EXE, tests its startup and restarts with the new app, runtime, models and tools. Private releases require access through a signed-in GitHub CLI. The optional NVIDIA runtime is kept separately.
-- **Faster rendering.** The default 4.26 Vulkan path keeps the model warm for two minutes, shares per-frame GPU features and pipes lossless pixels to FFmpeg. Other models keep the original renderer. The VapourSynth backend now streams directly too. Short renders help tune worker counts to the available GPU queues and memory.
-- **Optional NVIDIA acceleration.** CUDA can reuse encoder features. TensorRT 10 is available with additional packages and a compatible NVIDIA driver. See [NVIDIA setup and validation](CUDA-SETUP.md).
+## Roadmap
+
+- **AI upscaling** with a dedicated workflow.
+- Additional interpolation models and backends, individually evaluated for quality, speed and support.
+- More temporal-consistency and anti-warp research, especially occlusions and complicated motion.
+- Continued source-color fidelity, rendering performance and usability improvements.
+
+These are planned, not features already shipped.
 
 ## Development
 
-Run `py -B desktop.py` in a source checkout. See [source prerequisites](START-HERE.md#running-a-source-checkout) and [Windows packaging](launcher/README.md). Run the tests with `py -B -m unittest discover -s tests -v`. Third-party binaries and models are distributed through Releases and kept out of Git.
+Use official CPython 3.14 x64 with Tcl/Tk. From a trusted source checkout, run `py -3.14 -B desktop.py`. For the external-tools release build run `py -3.14 -B launcher/build_public.py <new-output-dir>/RiftDesk-Setup.exe`. Optional audited native helper packaging and first-party cache validation are documented in [launcher/README.md](launcher/README.md). `launcher/build_standalone.py --private-test` is only for approved private local test payloads; do not publish the dependency bundle. Run source tests using `py -3.14 -B -m unittest discover -s tests -v`.
+
+See [third-party notices](THIRD-PARTY-NOTICES.md) for exact component provenance and obligations.

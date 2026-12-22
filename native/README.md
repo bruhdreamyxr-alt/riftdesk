@@ -1,8 +1,10 @@
 # RiftDesk Vulkan stream worker
 
-## Adaptive anti-warp in 0.8.5
+## Adaptive anti-warp in RiftDesk 1.0
 
-For the standard RIFE 4.26 Vulkan stream, choose **2×** and enable **Adaptive anti-warp** beside **AI model**. Use **Match source** for lossless export. Preview and export use the same switch. Disable it to keep the unmodified RIFE results. Other models, custom FPS, classic fallback, protected cuts, repeated originals and the final hold bypass correction.
+Enable **Adaptive anti-warp** in Motion controls for all six supported model/backend choices and valid frame rates. The original optimized standard RIFE 4.26 Vulkan 2x/4x route is unchanged; other routes use timestamp-aware correction on generated frames. Protected cuts, repeated originals and the final hold are excluded. Use **Match source** to preserve source colors; turn off Adaptive anti-warp to compare unmodified RIFE predictions. Correction varies with motion and no method guarantees warp-free output.
+
+The worker and helper share the signed edge matcher in `ink_motion.h`. A confident direction on a largely stationary background allows a symmetric adjustment of the 4× network inputs at the quarter steps. The frame count, timestamps and midpoint input stay fixed. The renderer uses a steeper occlusion mask on these adjusted predictions. A stronger, unambiguous displacement also allows the CPU helper to recover missing detail using the nearer original frame. It checks local agreement, motion and gradient loss before mixing the displaced sample with the prediction. The foreground detector skips images above 2560 × 1440 pixels in area.
 
 After inference, the CPU examines the source pair and its generated midpoint. A rigid pan can be reconstructed by copying source pixels when a single even displacement explains the entire overlap. For local motion, the native helper matches high-contrast corners in both directions and checks nearby RGB patches, including a border, against both source frames. It only copies pixels where both endpoints support the same change. It avoids blending colors or filtering the full frame. The UI reports how many generated frames were corrected.
 
@@ -14,7 +16,7 @@ Build the local helper with LLVM-MinGW x64 from the repository root.
 clang -std=c11 -O3 -shared -static -Wall -Wextra -Werror "-Wl,--no-insert-timestamp" native/anti_warp.c -o bin/vulkan426/rift-anti-warp.dll
 ~~~
 
-The private launcher inventory pins the DLL. The source checkout can run the exact pan detector alone if the DLL is absent. For a reproducible 1080p comparison, generate the fixture, export it once with each build at 2× Match source and score the resulting files.
+The launcher inventory pins both the original optimized DLL and the separate timed DLL. For the timestamp-aware helper, compile current `native/anti_warp.c` to `bin/vulkan426/rift-anti-warp-timed.dll` (use the same compiler command above with the timed output filename), verify its exports and test before updating its inventory hash. Preserve the existing optimized DLL for 2x/4x parity. The source checkout can run the exact pan detector alone if the DLL is absent. For a reproducible 1080p comparison, generate the fixture, export it once with each build at 2× Match source and score the resulting files.
 
 ~~~powershell
 py -B tests/benchmark_anti_warp.py generate drawings.mkv

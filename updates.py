@@ -30,11 +30,12 @@ MAX_FILE = 16 * 1024 * 1024
 MAX_MANIFEST = 64 * 1024
 CORE = frozenset((
     "VERSION", "RiftDesk.pyw", "Start RiftDesk.cmd", "app.py", "desktop.py", "studio.py",
-    "installed_updates.py", "nvidia_rife.py", "vulkan_profile.py", "vulkan_stream.py", "vs_stream.py",
+    "installed_updates.py", "notifications.py", "nvidia_rife.py", "vulkan_profile.py", "vulkan_stream.py", "vs_stream.py",
     "engine.py", "latest.py", "pipeline.py", "rife_dependency.py", "updates.py",
+    "diagnostics.py", "recovery.py", "storage_guard.py", "anti_warp.py", "live_preview.py", "presence.py", "discord_presence.json",
 ))
 APP_FILES = CORE | {"README.md", "START-HERE.md", "CUDA-SETUP.md", "index.html",
-                    "Samples/RiftDesk Demo 12fps.mp4"}
+                    "Samples/RiftDesk Demo 12fps.mp4", "RELEASE-NOTES-1.0.0.md", "THIRD-PARTY-NOTICES.md"}
 PIN = "updates.json"
 DIRS = frozenset(("Samples", "bin", "bin/vulkan426", "models"))
 ROOTS = ("RiftDesk/", "RiftDesk-Desktop/", "RiftDesk-Windows/")
@@ -115,12 +116,21 @@ def _pin(root: Path) -> tuple[str, str]:
     return owner, repo
 
 
+def _private_dev_enabled():
+    return (os.environ.get("RIFTDESK_TEST_BUILD") == "1"
+            and os.environ.get("RIFTDESK_PRIVATE_UPDATES") == "1")
+
+def _require_private_dev():
+    if not _private_dev_enabled():
+        raise ValueError("Unsigned updates are manual-only. Open the official release page.")
+
 def _gh_cmd():
+    _require_private_dev()
     raw = shutil.which("gh.exe" if os.name == "nt" else "gh")
     if not raw:
         raise ValueError("GitHub CLI is missing. Install it and sign in using gh auth login in a terminal.")
     env = dict(os.environ)
-    for key in ("GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN", "GH_DEBUG", "GH_HOST"):
+    for key in ("GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN", "GH_DEBUG", "GH_HOST", "GH_CONFIG_DIR"):
         env.pop(key, None)
     env.update(GH_PROMPT_DISABLED="1", GH_NO_UPDATE_NOTIFIER="1",
                GH_NO_EXTENSION_UPDATE_NOTIFIER="1", NO_COLOR="1")
@@ -187,7 +197,10 @@ def _asset(items: list, name: str, limit: int) -> Asset:
 
 
 def check_for_update(root: Path) -> Update | None:
-    """Check the exact authenticated private repo for a newer stable release."""
+    """Public checks are always anonymous, fixed-repo and manual-only."""
+    if not _private_dev_enabled():
+        from installed_updates import check_for_update as public_check
+        return public_check(root)
     root = _safe(Path(root))
     owner, repo = _pin(root)
     current = app_version(root)
@@ -345,7 +358,8 @@ def _stage_temp(root: Path) -> Path:
 
 
 def stage_update(root: Path, update: Update, progress=None, cancelled=None) -> UpdatePlan:
-    """Download, authenticate and privately stage; does not change app files."""
+    """Private developer workflow; public unsigned updates cannot stage."""
+    _require_private_dev()
     root = _safe(Path(root))
     if _pin(root) != (update.owner, update.repo) or app_version(root) != update.current:
         raise ValueError("The installed version or repo pin changed. Check for updates again.")
@@ -415,7 +429,8 @@ def _log(root: Path, status: str, summary: str):
 
 
 def _apply(root: Path, stage: Path):
-    """Call only from independent helper after parent app process has exited."""
+    """Private developer workflow after the parent app process exited."""
+    _require_private_dev()
     root, stage = _safe(root), _safe(stage)
     if stage.parent != root or not stage.name.startswith(".riftdesk-update-"):
         raise ValueError("The independent update stage was not in the application folder.")
@@ -500,7 +515,8 @@ def _wait_parent(pid: int, stage: Path):
 
 
 def schedule_install(plan: UpdatePlan) -> None:
-    """Launch a helper; wait for its parent-exit handshake before allowing close."""
+    """Launch private developer helper after explicit opt-in."""
+    _require_private_dev()
     if os.name != "nt":
         raise ValueError("RiftDesk self-updates are supported on Windows only.")
     source = _safe(Path(__file__))
@@ -549,6 +565,8 @@ def main() -> int:
             parser.error(str(e))
         print(f"Verified manifest saved: {a.output}")
         return 0
+    if not _private_dev_enabled():
+        return 1
     try:
         _wait_parent(a.pid, _safe(a.stage))
         _apply(a.app_dir, a.stage)

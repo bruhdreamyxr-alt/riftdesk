@@ -15,6 +15,70 @@ def drawing(x=72, y=38):
 
 
 class AntiWarpTest(unittest.TestCase):
+    def test_foreground_tracking_uses_shared_displacement_without_mutating_sources(self):
+        width, height = 448, 240
+        guard = AdaptiveAntiWarp(width, height, 4)
+        if not guard.motion:
+            self.skipTest("0.8.6 native foreground matcher is not staged")
+        # Stationary texture rules out a pan. A distinctive moving pattern
+        # crosses the background by 120 pixels, with a missing central patch.
+        rng = random.Random(210)
+        bg = bytes(rng.randrange(100, 145) for _ in range(3 * width * height))
+        tile = [b"".join(bytes([rng.choice([4, 250])]) * 18 for _ in range(20))
+                for _ in range(20)]
+        def frame(x):
+            image = bytearray(bg)
+            for y in range(120):
+                start = 3 * ((y + 60) * width + x)
+                image[start:start+360] = tile[y // 6]
+            return bytes(image)
+        originals = [frame(60 + i * 30) for i in range(5)]
+        def damage(image, x):
+            rgb = bytearray(image)
+            for y in range(84, 156):
+                offset = 3 * (y * width + x + 24)
+                rgb[offset:offset+216] = bytes([127]) * 216
+            return rgb
+        predicted = [damage(originals[i], 60 + 30 * i) for i in range(1, 4)]
+        copies = list(map(bytes, predicted))
+        fixed = guard._interval(originals[0], predicted, originals[4])
+        self.assertEqual(predicted, copies)
+        for i, (before, after) in enumerate(zip(copies, fixed), 1):
+            target = originals[i]
+            self.assertNotEqual(before, after)
+            self.assertEqual(after[:60*width*3], bg[:60*width*3])
+            self.assertTrue(all(min(a,b) <= c <= max(a,b)
+                                for a,b,c in zip(before, target, after)))
+
+    def test_four_steps_keep_the_grid_and_displaced_endpoints_exact(self):
+        guard = AdaptiveAntiWarp(W, H, 4)
+        a, b = drawing(), drawing(104)
+        wrong = drawing(71)
+        source = [a, wrong, wrong, wrong, b, b, b, b]
+        def stream():
+            buf = bytearray()
+            for frame in source:
+                buf[:] = frame
+                yield buf
+        result = list(guard.frames(stream(), {}))
+        self.assertEqual(result, [a, drawing(80), drawing(88), drawing(96), b, b, b, b])
+        self.assertEqual((guard.checked, guard.repaired), (3, 3))
+        self.assertEqual(list(guard.frames(stream(), {2: 1, 3: 1, 4: 1})), source)
+        self.assertEqual((guard.checked, guard.repaired), (0, 0))
+        # No rounding a non-integer translation to the nearest pixel.
+        self.assertEqual(list(guard.frames([a, wrong, wrong, wrong, drawing(102)], {}))[1], wrong)
+        with self.assertRaises(ValueError):
+            AdaptiveAntiWarp(W, H, 1)
+
+    def test_four_steps_do_not_edit_cuts_or_identical_intervals(self):
+        guard = AdaptiveAntiWarp(W, H, 4)
+        a, b, c = drawing(), drawing(104), drawing(80)
+        source = [a, c, c, c, a, a, a, a, b, c, c, c, a, a, a, a]
+        result = list(guard.frames(source, {6: 5, 7: 5, 8: 5}))
+        self.assertEqual(result[:9], source[:9])
+        self.assertEqual(result[9:], [drawing(96), drawing(88), drawing(80), a, a, a, a])
+        self.assertEqual((guard.checked, guard.repaired), (3, 2))
+
     def test_textured_background_requires_local_agreement(self):
         guard = AdaptiveAntiWarp(W, H)
         if not guard.local:
@@ -124,3 +188,50 @@ class AntiWarpTest(unittest.TestCase):
         self.assertEqual(len(list(guard.frames([drawing()] * 3, {}))), 3)
         with self.assertRaises(ValueError):
             guard.repair(drawing(), b"", drawing(88))
+
+class TimedAntiWarpTest(unittest.TestCase):
+    def test_integer_and_fractional_grid_keep_anchors_cuts_and_final_hold(self):
+        originals = [drawing(72), drawing(92), drawing(112)]
+        for count in (9, 10, 18, 24, 48):
+            with self.subTest(count=count):
+                guard = AdaptiveAntiWarp(W, H, 3)
+                predicted = [drawing(71)] * count
+                fixed = list(guard.grid_frames(predicted, originals, 3, count, {}))
+                self.assertEqual(len(fixed), count)
+                for i, frame in enumerate(fixed):
+                    pair, step = divmod(i*3, count)
+                    if step == 0 or pair >= 2:
+                        self.assertEqual(frame, originals[pair])
+                    elif 20*step % count == 0:
+                        self.assertEqual(frame, drawing(72+pair*20+20*step//count))
+                self.assertGreater(guard.checked, 0)
+        cut = {i+1:1 for i in range(1,4)}
+        guard = AdaptiveAntiWarp(W, H, 4)
+        fixed = list(guard.grid_frames([drawing(71)]*12, originals, 3, 12, cut))
+        self.assertEqual(fixed[:4], [originals[0]]*4)
+        self.assertEqual(fixed[8:], [originals[2]]*4)
+
+    def test_timed_native_repairs_static_edges_at_non_midpoint_timestamps(self):
+        guard = AdaptiveAntiWarp(W, H, 3)
+        self.assertIsNotNone(guard.timed)
+        left = random.Random(41).randbytes(W*H*3)
+        right = bytearray(left)
+        right[:W*20*3] = bytes(W*20*3)
+        p = (W*50+68)*3
+        damaged = bytearray(left)
+        damaged[p] ^= 16
+        before = bytes(damaged)
+        fixed = guard._timed_interval(left, [damaged]*3, bytes(right), [1,2,5], 7)
+        self.assertEqual(fixed, [left]*3)
+        self.assertEqual(damaged, before)
+        self.assertEqual(guard.repaired,3)
+
+    def test_planar_stream_and_originals_exact(self):
+        n, count = 3, 9
+        original = [drawing(72),drawing(96),drawing(120)]
+        def make_planar(rgb):
+            return rgb[1::3]+rgb[2::3]+rgb[::3]
+        guard=AdaptiveAntiWarp(W,H,3)
+        out=list(guard.grid_frames([make_planar(drawing(71))]*count, original, n,count,{},planar=True))
+        self.assertEqual(out[::3],original)
+        self.assertEqual(out[1:3], [drawing(80),drawing(88)])

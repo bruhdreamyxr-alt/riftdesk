@@ -29,6 +29,14 @@ class Process:
 
 
 class VulkanStreamTests(unittest.TestCase):
+    def test_timing_flag_is_opt_in_and_preserves_skip_map(self):
+        def flags(count, smooth):
+            return stream.request(Path('.'), 192, 112, 2, count, 1, {3}, smooth=smooth)[-count:]
+        self.assertEqual(flags(8, True), bytes([2, 0, 1, 0, 0, 0, 0, 0]))
+        self.assertEqual(flags(8, False), bytes([0, 0, 1, 0, 0, 0, 0, 0]))
+        for count in (4, 6, 7, 9, 16):
+            self.assertEqual(flags(count, True), flags(count, False))
+
     def test_protocol_uses_utf16_units_and_one_based_cut_holds(self):
         folder = Path('video-🎬')
         data = stream.request(folder, 1920, 1080, 5000, 10417, 2, cut_holds({3754}, 5000, 10417))
@@ -110,9 +118,12 @@ class VulkanStreamTests(unittest.TestCase):
         host.model426 = Path('m')
         host.native = stream.VulkanWorker('.')
         self.addCleanup(host.native.close)
-        info = dict(fps='24', width=1920, height=1080)
+        info = dict(fps='24', width=1920, height=1080, duration=.2, estimated_frames=5)
+        host.jobs={}
+        host.recovery=None
         for cpus, mib, launched in ((4, 3072, True), (4, 2048, False), (4, None, False), (2, 8192, False)):
             with self.subTest(cpus=cpus, mib=mib), tempfile.TemporaryDirectory() as tmp:
+                host.output=host.scratch=Path(tmp)
                 job = app.Job('video.mp4', 'v426', 2, 'match source', 0, True, Path(tmp))
                 proc = Process(b'')
                 def interrupt(*args):

@@ -27,6 +27,8 @@ from engine import interpolate, vulkan_threads, _frame_header, _regular
 from latest import interpolate_latest, usable, unavailable_reason, tensorrt_unavailable_reason
 from vulkan_stream import VulkanWorker, WorkerFailure
 from vs_stream import vapoursynth_stream
+from recovery import RecoveryJournal, RecoveryError, record_from_job
+from storage_guard import StorageError, estimate_storage, check_space, check_free_floor, MIN_FREE
 from pipeline import (FACTORS, MAX_OUTPUT_FPS, MAX_OUTPUT_FRAMES, probe, decode,
                       encode, system_resources, video_workers, FrameStream, output_frames, cut_holds,
                       export_suffix, avi_frame_bytes)
@@ -42,7 +44,6 @@ _FACTOR_TEXT = frozenset(map(str, FACTORS))
 ROUTE = re.compile(r"/api/jobs/([a-f0-9]{20})/(file|cancel)\Z")
 CONTROL = re.compile(r"[\x00-\x1f\x7f]+")
 UNSAFE_NAME = re.compile(r'[<>:"/\\|?*]')
-MIN_FREE = 512 * 1024 ** 2
 
 
 def clean(s: str) -> str:
@@ -124,6 +125,63 @@ class QueueFull(ValueError):
     pass
 
 
+class PendingQueue(queue.Queue):
+    """A serial render queue with a pause gate and movable *waiting* jobs.
+    The running job is never in this queue. All deque changes use Queue's mutex;
+    the worker releases it before touching a Job or the App lock.
+    """
+    def __init__(self):
+        super().__init__()
+        self._paused=False
+
+    @property
+    def paused(self):
+        with self.mutex:return self._paused
+
+    def pause(self):
+        with self.not_empty:self._paused=True
+
+    def resume(self):
+        with self.not_empty:
+            self._paused=False
+            self.not_empty.notify_all()
+
+    def snapshot(self):
+        with self.mutex:return tuple(j for j in self.queue if j is not None)
+
+    def move(self,job,delta):
+        with self.mutex:
+            try:index=self.queue.index(job)
+            except ValueError:return False
+            target=index+delta
+            if not 0<=target<len(self.queue) or self.queue[target] is None:return False
+            self.queue[index],self.queue[target]=self.queue[target],self.queue[index]
+            return True
+
+    def remove_waiting(self,job):
+        with self.mutex:
+            try:self.queue.remove(job)
+            except ValueError:return False
+            self.unfinished_tasks-=1
+            if not self.unfinished_tasks:self.all_tasks_done.notify_all()
+            self.not_full.notify()
+            return True
+
+    def get(self,block=True,timeout=None):
+        end=None if timeout is None else time.monotonic()+timeout
+        with self.not_empty:
+            while self._paused or not self._qsize():
+                if not block:raise queue.Empty
+                if end is None:self.not_empty.wait()
+                else:
+                    remain=end-time.monotonic()
+                    if remain<=0:raise queue.Empty
+                    self.not_empty.wait(remain)
+            item=self._get()
+            self.not_full.notify()
+            return item
+
+
 class Job:
     def __init__(self, filename: str, model: str, factor: int, quality: str, gpu: int | None,
                  audio: bool, scratch: Path) -> None:
@@ -139,13 +197,23 @@ class Job:
         self.target_fps: Fraction | None = None
         self.protect_cuts = True
         self.anti_warp = False
+        self.cadence = False
+        self.cadenceFrames = 0
         self.antiWarpChecked = self.antiWarpRepaired = 0
         self.preview_start: float | None = None
+        self.preview_seconds: float = 3.0
         self.sceneCuts = 0
         self.overlap = False
         self.tmp = tempfile.TemporaryDirectory(prefix="riftdesk-", dir=scratch)
         self.folder = Path(self.tmp.name)
         self.input = self.folder / ("source" + Path(filename).suffix.lower())
+        self.original_source = None  # Desktop imports only; never exposed in public metadata.
+        self.source_signature = None
+        self.recovery_fingerprint = None
+        self.destination = None
+        self.storage_source_remaining = 0
+        self.storage_scratch_remaining = 0
+        self.storage_output_remaining = 0
         self.cancel = threading.Event()
         self.status, self.progress, self.message = "queued", 0, "Receiving local video"
         self.sourceFps = self.targetFps = self.processingFps = self.eta = None
@@ -167,7 +235,7 @@ class Job:
                 "processingFps", "eta", "frames", "totalFrames", "model", "quality",
                 "factor", "sourceRate", "targetRate", "warnings", "encoder", "cpuThreads",
                 "availableRamMiB", "stageSeconds", "vulkanThreads", "scratchEstimateBytes", "sceneCuts", "overlap",
-                "antiWarpChecked", "antiWarpRepaired")
+                "antiWarpChecked", "antiWarpRepaired", "cadenceFrames")
         result = {k: getattr(self, k) for k in keys}
         result["output"] = self.output.name if self.output else None
         result["elapsed"] = round((self.ended or time.monotonic()) - self.started, 1) if self.started else 0
@@ -181,66 +249,195 @@ class App:
         self.logical_cpu_count, _ = system_resources()
         self.output.mkdir(parents=True, exist_ok=True)
         self.scratch.mkdir(parents=True, exist_ok=True)
-        self.ffmpeg = locate("ffmpeg", args.ffmpeg)
-        self.ffprobe = locate("ffprobe", args.ffprobe)
-        if args.ffmpeg and not args.ffprobe:
-            near = Path(self.ffmpeg or "").with_name("ffprobe.exe" if os.name == "nt" else "ffprobe") if self.ffmpeg else None
-            if near and near.is_file():
-                self.ffprobe = str(near)
-        # Only explicit source-checkout overrides enable the legacy backend.
-        self.rife = locate("rife-ncnn-vulkan", args.rife) if args.rife else None
-        self.model = model_path(self.rife, args.model_dir) if self.rife else None
-        known_fork = ROOT / "bin" / "vulkan426" / ("rife-ncnn-vulkan.exe" if os.name == "nt" else "rife-ncnn-vulkan")
-        self.rife426 = locate("rife-ncnn-vulkan", args.rife426 or known_fork)
-        self.model426 = model_path(self.rife426, args.model_dir426, "rife-v4.26")
-        self.vulkan426 = bool(self.rife426 and self.model426)
-        self.variants = extra_models(ROOT) if self.rife426 else {}
-        self.vulkan_choices = {"v426": (self.rife426, self.model426)}
-        if self.rife and self.model:
-            self.vulkan_choices["v46"] = (self.rife, self.model)
-        self.vulkan_choices.update({key: (self.rife426, path) for key, path in self.variants.items()})
-        self.practical = args.practical.resolve()
-        self.cuda426 = bool(usable(self.practical))
-        self.trt_reason = tensorrt_unavailable_reason(self.practical)
-        self.native = VulkanWorker(ROOT)
-        ncnn = ROOT / "bin" / "dain" / ("dain-ncnn-vulkan.exe" if os.name == "nt" else "dain-ncnn-vulkan")
-        if not ncnn.is_file():
-            for folder in ("dain-ncnn-vulkan-20210210-windows", "dain-ncnn-vulkan-20220728-windows"):
-                portable = ncnn.parent / folder / ncnn.name
-                if portable.is_file():
-                    ncnn = portable
-                    break
-        self.dain = locate("dain-ncnn-vulkan", getattr(args, "dain", None) or (ncnn if ncnn.is_file() else None))
-        self.dain_model = getattr(args, "dain_model", None) or (
-            (Path(self.dain).parent / "best") if self.dain else ncnn.parent / "best")
-        self.dain_ready = bool(self.dain and self.dain_model.name == "best" and all(
-            (self.dain_model / (stem + ext)).is_file()
-            for stem in ("depthnet", "flownet", "ctxnet", "interpolation") for ext in (".param", ".bin")))
-        vs_root = ROOT / "bin" / "vapoursynth"
-        vs_local = vs_root / ("vspipe.exe" if os.name == "nt" else "vspipe")
-        if os.name == "nt" and not vs_local.is_file():
-            bundled = vs_root / "runtime" / "Scripts" / "vspipe.exe"
-            if bundled.is_file():
-                vs_local = bundled
-        self.vspipe = locate("vspipe", getattr(args, "vspipe", None) or (vs_local if vs_local.is_file() else None))
-        self.vs_plugin = getattr(args, "vs_rife_plugin", None) or vs_root / (
-            "librife_windows_x86-64.dll" if os.name == "nt" else "librife.so")
-        self.vs_model = getattr(args, "vs_rife_model", None) or vs_root / "rife-v4.26_ensembleFalse"
-        self.vs_ready = bool(self.vspipe and self.vs_plugin.is_file() and all(
-            (self.vs_model / name).is_file() for name in ("flownet.param", "flownet.bin")))
-        self.latest = self.vulkan426 or self.cuda426
-        self.latest_reason = unavailable_reason(self.practical) if not self.cuda426 else (
-            "Local files and packages found; CUDA and the model are checked at runtime."
-        )
+        self.public_setup=bool(getattr(args,"public_setup",False) or (ROOT/"public_setup.json").is_file())
+        if self.public_setup:
+            self.configure_public_tools()
+        else:
+            self.ffmpeg = locate("ffmpeg", args.ffmpeg)
+            self.ffprobe = locate("ffprobe", args.ffprobe)
+            if args.ffmpeg and not args.ffprobe:
+                near = Path(self.ffmpeg or "").with_name("ffprobe.exe" if os.name == "nt" else "ffprobe") if self.ffmpeg else None
+                if near and near.is_file():
+                    self.ffprobe = str(near)
+            # Only explicit source-checkout overrides enable the legacy backend.
+            self.rife = locate("rife-ncnn-vulkan", args.rife) if args.rife else None
+            self.model = model_path(self.rife, args.model_dir) if self.rife else None
+            known_fork = ROOT / "bin" / "vulkan426" / ("rife-ncnn-vulkan.exe" if os.name == "nt" else "rife-ncnn-vulkan")
+            self.rife426 = locate("rife-ncnn-vulkan", args.rife426 or known_fork)
+            self.model426 = model_path(self.rife426, args.model_dir426, "rife-v4.26")
+            self.vulkan426 = bool(self.rife426 and self.model426)
+            self.variants = extra_models(ROOT) if self.rife426 else {}
+            self.vulkan_choices = {"v426": (self.rife426, self.model426)}
+            if self.rife and self.model:
+                self.vulkan_choices["v46"] = (self.rife, self.model)
+            self.vulkan_choices.update({key: (self.rife426, path) for key, path in self.variants.items()})
+            self.practical = args.practical.resolve()
+            self.cuda426 = bool(usable(self.practical))
+            self.trt_reason = tensorrt_unavailable_reason(self.practical)
+            self.native = VulkanWorker(ROOT)
+            ncnn = ROOT / "bin" / "dain" / ("dain-ncnn-vulkan.exe" if os.name == "nt" else "dain-ncnn-vulkan")
+            if not ncnn.is_file():
+                for folder in ("dain-ncnn-vulkan-20210210-windows", "dain-ncnn-vulkan-20220728-windows"):
+                    portable = ncnn.parent / folder / ncnn.name
+                    if portable.is_file():
+                        ncnn = portable
+                        break
+            self.dain = locate("dain-ncnn-vulkan", getattr(args, "dain", None) or (ncnn if ncnn.is_file() else None))
+            self.dain_model = getattr(args, "dain_model", None) or (
+                (Path(self.dain).parent / "best") if self.dain else ncnn.parent / "best")
+            self.dain_ready = bool(self.dain and self.dain_model.name == "best" and all(
+                (self.dain_model / (stem + ext)).is_file()
+                for stem in ("depthnet", "flownet", "ctxnet", "interpolation") for ext in (".param", ".bin")))
+            vs_root = ROOT / "bin" / "vapoursynth"
+            vs_local = vs_root / ("vspipe.exe" if os.name == "nt" else "vspipe")
+            if os.name == "nt" and not vs_local.is_file():
+                bundled = vs_root / "runtime" / "Scripts" / "vspipe.exe"
+                if bundled.is_file():
+                    vs_local = bundled
+            self.vspipe = locate("vspipe", getattr(args, "vspipe", None) or (vs_local if vs_local.is_file() else None))
+            self.vs_plugin = getattr(args, "vs_rife_plugin", None) or vs_root / (
+                "librife_windows_x86-64.dll" if os.name == "nt" else "librife.so")
+            self.vs_model = getattr(args, "vs_rife_model", None) or vs_root / "rife-v4.26_ensembleFalse"
+            self.vs_ready = bool(self.vspipe and self.vs_plugin.is_file() and all(
+                (self.vs_model / name).is_file() for name in ("flownet.param", "flownet.bin")))
+            self.latest = self.vulkan426 or self.cuda426
+            self.latest_reason = unavailable_reason(self.practical) if not self.cuda426 else (
+                "Local files and packages found; CUDA and the model are checked at runtime."
+            )
         self.token = secrets.token_urlsafe(32)
         self.lock = threading.RLock()
         self.jobs: dict[str, Job] = {}
-        self.ready: queue.Queue[Job | None] = queue.Queue()
+        self.ready: PendingQueue = PendingQueue()
+        self.recovery = None
+        self.recovery_records = []
+        self.recovery_warning = ""
+        self.recovery_frozen = False
+        self._last_recovery = None
         self.worker = threading.Thread(target=self.loop, daemon=True, name="RiftDesk worker")
         self.worker.start()
 
+    def verify_public_helpers(self):
+        # Only helper bytes specifically pinned in the launcher's verified
+        # first-party manifest can be enabled. Extra DLLs in the cache are ignored.
+        names=("bin/vulkan426/rift-vulkan.exe","bin/vulkan426/rift-anti-warp.dll","bin/vulkan426/rift-anti-warp-timed.dll")
+        verified=set()
+        try:
+            marker=ROOT/"public_setup.json"
+            if marker.is_symlink() or marker.stat().st_size>16384:return verified
+            data=json.loads(marker.read_text(encoding="ascii"))
+            if data.get("schema")!=1 or not isinstance(data.get("helpers"),dict):return verified
+            for name in names:
+                row=data["helpers"].get(name)
+                if not isinstance(row,dict):continue
+                path=ROOT/name
+                if path.is_symlink() or not path.is_file() or path.stat().st_size!=row.get("bytes"):continue
+                with path.open("rb") as stream:
+                    if hashlib.file_digest(stream,"sha256").hexdigest()==row.get("sha256"):verified.add(name)
+        except (OSError,ValueError,TypeError,AttributeError):pass
+        return verified
+
+    def configure_public_tools(self):
+        # This distribution never discovers arbitrary PATH executables, legacy
+        # CUDA/DAIN, or extra model data in the app cache. Tools come only from
+        # the verified provider suite or explicitly fingerprinted user choices.
+        from rife_dependency import provider_status
+        try:self.provider_state=provider_status()
+        except (OSError,ValueError,RuntimeError):self.provider_state={}
+        state=self.provider_state
+        self.provider_invalid=False
+        self.ffmpeg=str(state["ffmpeg"]) if state.get("ffmpeg_ready") and state.get("ffmpeg") else None
+        self.ffprobe=str(state["ffprobe"]) if state.get("ffmpeg_ready") and state.get("ffprobe") else None
+        self.rife=self.model=None
+        self.rife426=self.model426=None
+        self.variants={}
+        if state.get("rife_ready"):
+            suite=Path(state["rife_root"])
+            self.rife426=str(suite/"bin/vulkan426/rife-ncnn-vulkan.exe")
+            self.model426=suite/"bin/vulkan426/rife-v4.26"
+            self.variants={key:suite/"models"/key for key in ("rife-v4.26-large","rife-v4.25","rife-v4.25-heavy","rife-v4.25-lite")}
+        self.vulkan426=bool(self.rife426 and self.model426)
+        self.vulkan_choices={"v426":(self.rife426,self.model426),**{k:(self.rife426,v) for k,v in self.variants.items()}}
+        self.practical=ROOT/"unused";self.cuda426=False;self.trt_reason="Not available in the external-tools edition."
+        self.dain=None;self.dain_ready=False
+        helpers=self.verify_public_helpers()
+        self.public_native="bin/vulkan426/rift-vulkan.exe" in helpers
+        self.public_antiwarp=all(n in helpers for n in ("bin/vulkan426/rift-anti-warp.dll","bin/vulkan426/rift-anti-warp-timed.dll"))
+        self.native=VulkanWorker(ROOT);self.native.disabled=not self.public_native
+        self.vspipe=str(state["vspipe"]) if state.get("vs_ready") else None
+        self.vs_plugin=Path(state["vs_plugin"]) if state.get("vs_ready") else None
+        self.vs_model=Path(state["vs_model"]) if state.get("vs_ready") else None
+        self.vs_ready=bool(self.vspipe and self.vs_plugin and self.vs_model)
+        self.latest=self.vulkan426;self.latest_reason="Optional NVIDIA backends are not included."
+
+    def validate_public_tools(self,model=None,*,media_only=False):
+        if not getattr(self,"public_setup",False):return
+        from rife_dependency import provider_status
+        def invalid(message):
+            self.provider_invalid=True
+            raise ValueError(message)
+        try:data=provider_status()
+        except (ValueError,OSError,RuntimeError):invalid("Approved tools cannot be verified. Recheck tools in Settings.")
+        if not data.get("ffmpeg_ready") or str(data.get("ffmpeg"))!=self.ffmpeg or str(data.get("ffprobe"))!=self.ffprobe:
+            invalid("Approved media tools changed or are unavailable. Open Settings and check the local tools again.")
+        if media_only:return
+        if model=="rifevs":
+            if not data.get("vs_ready") or str(data.get("vspipe"))!=self.vspipe or Path(data["vs_plugin"])!=self.vs_plugin or Path(data["vs_model"])!=self.vs_model:
+                invalid("Approved VapourSynth tools changed or are unavailable. Recheck the local tools.")
+        elif not data.get("rife_ready") or Path(data["rife_root"])/"bin/vulkan426/rife-ncnn-vulkan.exe"!=Path(self.rife426 or "."):
+            invalid("Approved RIFE tools changed or are unavailable. Recheck the local tools.")
+        if self.public_native or self.public_antiwarp:
+            helpers=self.verify_public_helpers()
+            if (self.public_native and "bin/vulkan426/rift-vulkan.exe" not in helpers) or (self.public_antiwarp and not all(n in helpers for n in ("bin/vulkan426/rift-anti-warp.dll","bin/vulkan426/rift-anti-warp-timed.dll"))):
+                invalid("RiftDesk native helper verification failed. Reopen the verified launcher.")
+
+    def open_recovery(self, path):
+        """Desktop only. Never stage or start recovered jobs automatically."""
+        try:
+            self.recovery=RecoveryJournal(path)
+            snapshot=self.recovery.load()
+            self.recovery_records=list(snapshot.jobs)
+            self.recovery_warning=snapshot.warning or ""
+        except (OSError,RecoveryError) as e:
+            self.recovery_warning=str(e) or "Queue recovery unavailable."
+
+    def persist_recovery(self, *, required=False):
+        with self.lock:
+            if not getattr(self,"recovery",None) or self.recovery_frozen:return
+            try:
+                pending=list(self.ready.snapshot())
+                ordered=[j for j in self.jobs.values() if j.status!="queued"] + pending + [j for j in self.jobs.values() if j.status=="queued" and j not in pending]
+                records=list(self.recovery_records)
+                originals={r["id"] for r in records}
+                for job in ordered:
+                    if job.cancel.is_set() or job.id in originals:continue
+                    row=record_from_job(job, job.destination or self.output)
+                    if row:records.append(row)
+                value=(records,self.ready.paused)
+                if value!=self._last_recovery:
+                    self.recovery.save(*value)
+                    self._last_recovery=value
+                self.recovery_warning=""
+            except (OSError,RecoveryError) as e:
+                self.recovery_warning=str(e)
+                if required:raise ValueError("Unable to save queue recovery. No new render was queued.") from None
+
+    def discard_recovery(self):
+        with self.lock:
+            if not self.recovery:return
+            self.recovery.discard()
+            self.recovery_records=[]
+            self._last_recovery=None
+            self.recovery_warning=""
+            self.persist_recovery(required=True)
+
+    def freeze_recovery(self):
+        with self.lock:
+            self.persist_recovery()
+            self.recovery_frozen=True
+
     def config(self):
         vulkan = bool(self.rife and self.model)
+        variants = self.variants if not getattr(self,"public_setup",False) else {k:self.variants.get(k) for k in ("rife-v4.26-large","rife-v4.25","rife-v4.25-heavy","rife-v4.25-lite")}
         return {"token": self.token, "outDir": str(self.output),
                 "ffmpeg": bool(self.ffmpeg and self.ffprobe), "rife": vulkan or self.vulkan426, "latest": self.latest,
                 "maxBytes": MAX_BYTES, "logicalCpuCount": self.logical_cpu_count,
@@ -252,8 +449,8 @@ class App:
                      "available": self.vulkan426, "detail": ("Compatible Vulkan files found; GPU checked when a job starts."
                      if self.vulkan426 else "Use the TNTwise 20250112 Vulkan build with its matching RIFE v4.26 models.")},
                     *({"id": key, "label": model_label(key), "backend": "NCNN / Vulkan",
-                       "factors": list(FACTORS), "available": True, "detail": "TNTwise Vulkan model."}
-                      for key in self.variants),
+                       "factors": list(FACTORS), "available": bool(path), "detail": "TNTwise Vulkan model."}
+                      for key,path in variants.items()),
                     {"id": "v426cuda", "label": "RIFE v4.26", "backend": "CUDA / Practical-RIFE", "factors": list(FACTORS),
                      "available": self.cuda426, "detail": self.latest_reason},
                     {"id": "v426trt", "label": "RIFE v4.26", "backend": "NVIDIA / TensorRT",
@@ -267,8 +464,34 @@ class App:
                      "detail": "Requires the upstream DAIN executable and its best model folder. See START-HERE.md."},
                 ], key=model_order)}
 
+    def storage_requirements(self, extras=(), excluding=None):
+        # The worker is serial, so reserve the maximum working-frame space,
+        # not a sum of incompatible simultaneous scratch peaks. All staged
+        # source copies and all future exports, however, can coexist.
+        pending=[(j.storage_source_remaining,j.storage_scratch_remaining,
+                  j.storage_output_remaining,j.destination or self.output)
+                 for j in self.jobs.values() if j is not excluding and
+                 j.status not in TERMINAL]
+        plans=pending+list(extras)
+        source=sum(p[0] for p in plans)
+        scratch=max((p[1] for p in plans),default=0)
+        return [(self.scratch,source+scratch)]+[(p[3],p[2]) for p in plans]
+
+    def check_storage(self, extras=(), excluding=None):
+        with self.lock:
+            return check_space(self.storage_requirements(extras,excluding))
+
+    def reserve_render(self,job,plan,*,decoded=True,rendered=True):
+        scratch=(plan.decoded_bytes if decoded else 0)+(plan.rendered_bytes if rendered else 0)
+        with self.lock:
+            self.check_storage([(0,scratch,plan.output_bytes,job.destination or self.output)],excluding=job)
+            job.storage_source_remaining=0
+            job.storage_scratch_remaining=scratch
+            job.storage_output_remaining=plan.output_bytes
+
     def register(self, filename: str, model: str, factor: int, quality: str,
-                 gpu: int | None, audio: bool, length: int) -> Job:
+                 gpu: int | None, audio: bool, length: int, *, recovered_id=None, destination=None, storage_plan=None) -> Job:
+        if getattr(self,"public_setup",False):self.validate_public_tools(model)
         if type(factor) is not int or factor not in FACTORS:
             raise QueueFull("Choose one of the supported 2× to 16× multipliers.")
         if not self.ffmpeg or not self.ffprobe:
@@ -291,9 +514,11 @@ class App:
             raise QueueFull("Set up the RIFE VapourSynth tools in START-HERE.md first.")
         if model == "dain" and not self.dain_ready:
             raise QueueFull("Set up the DAIN NCNN executable and its model in START-HERE.md first.")
-        if shutil.disk_usage(self.scratch).free < length + MIN_FREE:
-            raise QueueFull("The temporary drive is low on space. Set --scratch to a drive with room.")
         with self.lock:
+            output=destination or self.output
+            work=(storage_plan.decoded_bytes + (0 if model=="rifevs" or (model=="v426" and (not self.public_setup or self.public_native)) else storage_plan.rendered_bytes)) if storage_plan else 0
+            reserved=storage_plan.output_bytes if storage_plan else 0
+            self.check_storage([(length,work,reserved,output)])
             if sum(j.status not in TERMINAL for j in self.jobs.values()) >= MAX_ACTIVE:
                 raise QueueFull("Six items are active. Wait for one to finish or cancel one.")
             while len(self.jobs) >= MAX_HISTORY:
@@ -302,6 +527,15 @@ class App:
                     break
                 del self.jobs[key]
             job = Job(filename, model, factor, quality, gpu, audio, self.scratch)
+            if recovered_id is not None:
+                if recovered_id in self.jobs:
+                    job.tmp.cleanup()
+                    raise QueueFull("This recovered item is already registered.")
+                job.id=recovered_id
+            job.destination=output
+            job.storage_source_remaining=length
+            job.storage_scratch_remaining=work
+            job.storage_output_remaining=reserved
             self.jobs[job.id] = job
             return job
 
@@ -309,12 +543,30 @@ class App:
         with self.lock:
             for k, v in state.items():
                 setattr(job, k, v)
+            if state.get("status") in TERMINAL:self.persist_recovery()
 
     def abandon(self, job):
         with self.lock:
             self.jobs.pop(job.id, None)
+            self.persist_recovery()
         with suppress(OSError):
             job.tmp.cleanup()
+
+    def cancel_job(self,job):
+        """Waiting jobs can be cancelled immediately even when paused.
+        Imports and running jobs receive the existing cancellation signal.
+        """
+        with self.lock:
+            if job.status in TERMINAL:return False
+            job.cancel.set()
+            if self.ready.remove_waiting(job):
+                job.status="cancelled";job.message="Cancelled before rendering";job.progress=None
+                job.eta=None;job.ended=time.monotonic()
+                with suppress(OSError):job.tmp.cleanup()
+            else:
+                job.message="Cancelling."
+            self.persist_recovery()
+            return True
 
     def loop(self):
         while True:
@@ -336,32 +588,35 @@ class App:
 
     def perform(self, job):
         cancelled = job.cancel.is_set
+        destination = job.destination or self.output
         low_space = False
+        disk_error = ""
         next_disk = 0.0
         phases: dict[str, float] = {}
-        check_output_drive = False
         prestart = False
         def stage_done(name, started):
             phases[name] = round(time.monotonic() - started, 3)
             self.change(job, stageSeconds=dict(phases))
 
         def stop():
-            nonlocal low_space, next_disk
+            nonlocal low_space, next_disk, disk_error
             if cancelled():
                 return True
             now = time.monotonic()
             if now >= next_disk:
-                next_disk = now + 2
+                next_disk = now + .5
                 try:
-                    low_space = shutil.disk_usage(job.folder).free < MIN_FREE or (
-                        check_output_drive and shutil.disk_usage(self.output).free < MIN_FREE)
-                except OSError:
-                    low_space = False
+                    check_free_floor(job.folder,destination)
+                except StorageError as exc:
+                    low_space=True;disk_error=str(exc)
             return low_space
 
         try:
             if cancelled():
                 raise InterruptedError
+            if getattr(self,"public_setup",False):self.validate_public_tools(job.model_key)
+            if getattr(self,"public_setup",False) and ((job.anti_warp and not self.public_antiwarp) or (job.cadence and not self.public_native)):
+                raise ValueError("Native motion helpers are not installed in the external-tools edition. Review the original settings before retrying.")
             self.change(job, status="probing", progress=1, message="Reading source video", started=time.monotonic())
             phase_started = time.monotonic()
             info = dict(probe(self.ffprobe, job.input, cancelled=stop))
@@ -377,7 +632,7 @@ class App:
                 raise ValueError(f"Output would exceed {MAX_OUTPUT_FPS} FPS. Choose a lower multiplier.")
             info.update(audio_enabled=job.audio and job.preview_start is None,
                         max_frames=MAX_OUTPUT_FRAMES // multiplier, output_rate=final_fps,
-                        preview_start=job.preview_start, protect_cuts=job.protect_cuts)
+                        preview_start=job.preview_start, preview_seconds=job.preview_seconds, protect_cuts=job.protect_cuts)
             width, height = int(info["width"]), int(info["height"])
             suffix = export_suffix(info, job.quality)
             container = suffix[1:].upper()
@@ -393,15 +648,20 @@ class App:
                         sourceRate=str(fps), targetRate=str(final_fps), vulkanThreads=threads,
                         cpuThreads=workers, availableRamMiB=avail_mib,
                         warnings=[str(x)[:180] for x in info.get("warnings", [])[:4]])
+            native = (not getattr(self,"public_setup",False) or self.public_native) and job.model_key == "v426" and (avail_mib or 0) >= 2048 and width * height <= 2560 * 1440
+            plan=estimate_storage(info,job.factor,job.quality,target_fps=final_fps,
+                preview_seconds=job.preview_seconds if job.preview_start is not None else None,
+                audio=job.audio,output_suffix=suffix)
+            self.reserve_render(job,plan,rendered=not(native or job.model_key=="rifevs"))
             decoded, rendered = job.folder / "decoded", job.folder / "rendered"
             decoded.mkdir(); rendered.mkdir()
             decode_progress = self.stage(job, "decoding", 3, 13, "Preparing source frames")
             phase_started = time.monotonic()
-            native = job.model_key == "v426" and (avail_mib or 0) >= 2048 and width * height <= 2560 * 1440
             # Keep an extra GiB of headroom when FFmpeg and Vulkan initialize together.
             prestart = native and cpus >= 4 and avail_mib >= 3072 and not info.get("hdr")
             if prestart and not cancelled():
                 self.native.prestart(self.model426, job.gpu)
+            if getattr(self,"public_setup",False):self.validate_public_tools(job.model_key)
             n = decode(self.ffmpeg, job.input, decoded, info, job.quality, decode_progress, stop)
             stage_done("decode", phase_started)
             if stop():
@@ -416,10 +676,10 @@ class App:
             png_bytes = info.get("decoded_png_bytes", 0)
             scratch_estimate = round(png_bytes * (multiplier + 1)) if png_bytes else None
             warnings = list(job.warnings)
-            if suffix == ".avi":
-                size = avi_frame_bytes(width, height) * count
-                if shutil.disk_usage(self.output).free < size + MIN_FREE:
-                    raise ValueError(f"RGB AVI needs at least {size / 1024**3:.2f} GiB plus free working space. Choose Compatible MP4 or a larger drive.")
+            plan=estimate_storage(info,job.factor,job.quality,target_fps=final_fps,
+                preview_seconds=job.preview_seconds if job.preview_start is not None else None,
+                audio=job.audio,output_suffix=suffix,source_count=n,output_count=count)
+            self.reserve_render(job,plan,decoded=False,rendered=not(native or job.model_key=="rifevs"))
             if job.quality in {"lossless rgb", "match source", "rgb avi"}:
                 warnings = [w for w in warnings if not w.startswith("Odd dimensions")]
             if multiplier > 4:
@@ -458,6 +718,7 @@ class App:
                 self.change(job, warnings=job.warnings + [str(reason)[:200]])
 
             def synthesize(encoder=None):
+                if getattr(self,"public_setup",False):self.validate_public_tools(job.model_key)
                 def stop_render():
                     # End GPU work immediately if the parallel encoder failed.
                     if encoder is not None and encoder.done():
@@ -487,7 +748,7 @@ class App:
                     raise InterruptedError
                 self.change(job, frames=actual)
 
-            target = self.output / f"{job.name} - {float(final_fps):.3f}".rstrip("0").rstrip(".")
+            target = destination / f"{job.name} - {float(final_fps):.3f}".rstrip("0").rstrip(".")
             target = target.with_name(target.name + f"fps [{job.id[:10]}]{suffix}")
             message = f"Writing {container}" + (" with source audio" if info["audio_enabled"] and info["has_audio"] else " without audio")
             # Avoid a second full processing pass on capable systems. Retain the
@@ -495,22 +756,43 @@ class App:
             overlap = (job.model_key in self.vulkan_choices and cpus >= 4 and
                        (avail_mib or 0) >= max(2048, width * height * 160 // 2**20))
             self.change(job, overlap=overlap)
-            check_output_drive = True
             next_disk = 0.0
             raw = None
             guard = None
+            cadence_active = bool(job.cadence and job.protect_cuts and native and count in (2*n, 4*n)
+                                  and final_fps == (count//n)*fps and not info.get("hdr"))
+            if job.anti_warp:
+                from anti_warp import AdaptiveAntiWarp, png_rgb_frames
+                from pipeline import RawFrameStream
+                guard = AdaptiveAntiWarp(width, height, min(16, max(2, count // n)))
+                if not guard.timed:
+                    raise ValueError("The timed anti-warp dependency is missing. Repair or reinstall RiftDesk.")
+            optimized_guard = (guard if native and count in (2*n, 4*n)
+                               and final_fps == (count//n)*fps else None)
+
+            def corrected_stream(render_stream=None):
+                def frames(finished):
+                    def interrupted():
+                        return finished.is_set() or stop()
+                    source = png_rgb_frames(self.ffmpeg, decoded, width*height*3, n, interrupted)
+                    predicted = (render_stream.factory(finished) if render_stream is not None else
+                                 png_rgb_frames(self.ffmpeg, rendered, width*height*3, count, interrupted))
+                    yield from guard.grid_frames(predicted, source, n, count, holds,
+                        planar=render_stream is not None and render_stream.pixel_format == "gbrp")
+                return RawFrameStream(frames, width, height, count)
+
+            if getattr(self,"public_setup",False):self.validate_public_tools(job.model_key)
             if native:
-                if job.anti_warp and final_fps == 2 * fps and count == 2 * n:
-                    from anti_warp import AdaptiveAntiWarp
-                    guard = AdaptiveAntiWarp(width, height)
                 raw = self.native.prepare(self.model426, decoded, width, height, n, count, job.gpu,
                     threads, holds, cuts, processed, stop,
-                    lambda workers: self.change(job, vulkanThreads=f"1:{workers}:1"), guard=guard)
+                    lambda workers: self.change(job, vulkanThreads=f"1:{workers}:1"), guard=optimized_guard, cadence=cadence_active)
                 if raw is None and prestart:
                     self.native.discard_pending()
             elif job.model_key == "rifevs":
                 raw = vapoursynth_stream(self.vspipe, self.vs_plugin, self.vs_model, decoded,
                     rendered, n, job.factor, fps, job.gpu, threads, processed, stop, cuts=cuts)
+            if raw is not None and guard is not None and optimized_guard is None:
+                raw = corrected_stream(raw)
             if raw is not None:
                 info["stream"] = raw
                 if feed:
@@ -532,8 +814,24 @@ class App:
                     stage_done("interpolate_and_encode", phase_started)
                     if guard is not None:
                         self.change(job, antiWarpChecked=guard.checked, antiWarpRepaired=guard.repaired)
-                    self.change(job, frames=count)
-            if raw is None and overlap:
+                    self.change(job, frames=count, cadenceFrames=len(getattr(raw, "cadence_changed", ())))
+            if raw is None:
+                # Native failure can require full numbered PNG scratch; validate before fallback writes.
+                self.reserve_render(job,plan,decoded=False,rendered=True)
+            if raw is None and guard is not None:
+                # Classic/file renderer and native recovery use the same correction.
+                # Do not publish uncorrected PNGs to the parallel encoder.
+                synthesize()
+                info["stream"] = corrected_stream()
+                if feed:
+                    info["stream"].preview = sample
+                self.change(job, overlap=False)
+                enc_progress = self.stage(job, "encoding", 84, 15, message + " with anti-warp")
+                phase_started = time.monotonic()
+                encode(self.ffmpeg, job.input, rendered, target, info, job.factor, job.quality,
+                       count, enc_progress, stop)
+                self.change(job, antiWarpChecked=guard.checked, antiWarpRepaired=guard.repaired)
+            elif raw is None and overlap:
                 def check_frame(path):
                     st = path.lstat()
                     if not _regular(st) or st.st_size > 512 * 1024**2 or _frame_header(path) != (width, height):
@@ -592,19 +890,24 @@ class App:
                 message = "Export complete · Match source"
             if cuts:
                 message += f" · {len(cuts)} protected cut{'s' if len(cuts) != 1 else ''}"
-            if guard is not None and raw is not None and guard.repaired:
+            if guard is not None and guard.repaired:
                 message += f" · Anti-warp corrected {guard.repaired} frame{'s' if guard.repaired != 1 else ''}"
-            elif job.anti_warp and (guard is None or raw is None):
-                message += " · Anti-warp inactive"
+            elif guard is not None:
+                message += f" · Anti-warp checked {guard.checked} frames; no safe corrections"
+            if job.cadence:
+                message += f" | Cadence: {job.cadenceFrames} retimed slots" if raw is not None and cadence_active else " | Cadence inactive"
             self.change(job, status="done", progress=100, message=message, eta=None, output=target, encoder=enc)
         except InterruptedError:
             if low_space and not cancelled():
                 self.change(job, status="failed", progress=None, eta=None,
-                            message="The temporary or export drive ran low on space. Try a shorter clip or another drive.")
+                            message=disk_error or "The temporary or export drive ran low on space. Try a shorter clip or another drive.")
             else:
                 self.change(job, status="cancelled", progress=None, eta=None, message="Cancelled")
         except (ValueError, RuntimeError, TimeoutError) as e:
             self.change(job, status="failed", progress=None, eta=None, message=clean_error(e))
+        except FileExistsError:
+            self.change(job,status="failed",progress=None,eta=None,
+                        message="Output already exists. No file was overwritten. Retry to use a new unique export name.")
         except OSError:
             self.change(job, status="failed", progress=None, eta=None,
                         message="Could not read or save the files. Check drive space, paths, and write permissions.")
@@ -620,13 +923,16 @@ class App:
                 job.tmp.cleanup()
 
     def shutdown(self):
+        self.freeze_recovery()
         with self.lock:
             for job in self.jobs.values():
                 if job.status not in TERMINAL:
                     job.cancel.set()
+        self.ready.resume()  # cancellation must drain even if the user paused
         self.ready.put(None)
         self.worker.join(6)
         self.native.close()
+        if self.recovery and not self.worker.is_alive():self.recovery.close()
 
 
 class Server(ThreadingHTTPServer):
@@ -767,15 +1073,19 @@ class Handler(BaseHTTPRequestHandler):
             job = app.register(filename, model, int(factor), quality, None if gpu == "auto" else int(gpu), audio == "1", length)
             try:
                 remaining = length
+                next_check=0.0
                 with job.input.open("xb") as dest:
                     while remaining:
                         if job.cancel.is_set():
                             raise InterruptedError
+                        if time.monotonic()>=next_check:
+                            check_free_floor(job.folder,job.destination);next_check=time.monotonic()+.5
                         chunk = self.rfile.read(min(remaining, 256 * 1024))
                         if not chunk:
                             raise ValueError("The local transfer ended early. Try the file again.")
                         dest.write(chunk)
                         remaining -= len(chunk)
+                        job.storage_source_remaining=remaining
             except (OSError, ValueError, InterruptedError):
                 app.abandon(job)
                 raise

@@ -16,14 +16,12 @@ def check(folder):
     from anti_warp import AdaptiveAntiWarp
     assert AdaptiveAntiWarp(1920, 1080).local is not None
     import tkinter as tk
-    from latest import _SHA256
-    import hashlib
     assert Path(sys.executable).is_relative_to(ROOT)
     assert all(Path(x).resolve().is_relative_to(ROOT) for x in sys.path)
-    assert hashlib.sha256((ROOT / "Practical-RIFE/train_log/flownet.pkl").read_bytes()).hexdigest() == _SHA256
+    assert not (ROOT / "Practical-RIFE/train_log/flownet.pkl").exists()
     root = tk.Tk()
     root.withdraw()
-    args = desktop.parse_args(["--output", str(folder / "exports"), "--scratch", str(folder / "tmp")])
+    args = desktop.parse_args(["--output", str(folder / "exports"), "--scratch", str(folder / "tmp"), "--smoke-ui"])
     app = desktop.App(args)
     try:
         gui = desktop.Desktop(root, args, app)
@@ -32,23 +30,26 @@ def check(folder):
         gui.setup()
         root.update_idletasks()
         gui.setup_window.destroy()
-        gui.advanced_window.destroy()
-        for tool in (app.ffmpeg, app.ffprobe, app.rife426, app.dain, app.vspipe):
+        assert gui.workspace.select() == str(gui.tabs["Settings"])
+        gui.show_workspace("Interpolation")
+        assert "Diagnostics" in gui.tabs and app.recovery is None  # tests never access a user journal
+        assert (ROOT / "VERSION").read_text(encoding="ascii").strip() == json.loads((ROOT / "standalone.json").read_text())["version"]
+        for tool in (app.ffmpeg, app.ffprobe, app.rife426, app.vspipe):
             assert tool and Path(tool).resolve().is_relative_to(ROOT) and Path(tool).is_file(), tool
         assert app.native.exe.is_file()
-        assert len(app.vulkan_choices) == 7 and "v46" not in app.vulkan_choices
-        order = [model["id"] for model in app.config()["models"]]
-        assert order[:5] == ["v426", "rife-v4.26-large", "v426cuda", "v426trt", "rifevs"], order
+        assert len(app.vulkan_choices) == 5 and "v46" not in app.vulkan_choices
+        order = [model["id"] for model in desktop.ranked_models(app.config()["models"]).values()]
+        assert order == ["v426", "rife-v4.26-large", "rifevs", "rife-v4.25", "rife-v4.25-heavy", "rife-v4.25-lite"], order
         assert not any(key.startswith("rife-v4.22") for key in order)
         assert gui.preset.get() == "Match source"
-        assert app.vs_ready and app.dain_ready
+        assert app.vs_ready and not app.dain_ready
         sample = ROOT / "Samples/RiftDesk Demo 12fps.mp4"
         source = folder / "short clip.mp4"
         subprocess.run([app.ffmpeg, "-nostdin", "-v", "error", "-n", "-i", str(sample), "-frames:v", "3",
                         "-vf", "scale=160:96", "-an", "-c:v", "libx264", str(source)], check=True,
                        creationflags=subprocess.CREATE_NO_WINDOW, timeout=20)
         with (folder / "checks.jsonl").open("x", encoding="utf-8") as log:
-            for key in ["v426", "rifevs", "dain", *app.variants]:
+            for key in ["v426", "rifevs", *app.variants]:
                 clip = sample if key == "v426" else source
                 job = app.register(clip.name, key, 2, "match source", None, True, 0)
                 job.input = clip

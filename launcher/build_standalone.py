@@ -5,6 +5,7 @@ import hashlib
 import json
 import os
 import py_compile
+import re
 import shutil
 import subprocess
 import sys
@@ -17,9 +18,9 @@ else:
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent
-APP = ("RiftDesk.pyw", "VERSION", "README.md", "START-HERE.md", "CUDA-SETUP.md",
-       "app.py", "desktop.py", "studio.py", "launcher/RiftDesk.ico", "engine.py", "latest.py", "pipeline.py", "rife_dependency.py",
-       "installed_updates.py", "anti_warp.py", "live_preview.py", "nvidia_rife.py", "vulkan_profile.py", "vulkan_stream.py", "vs_stream.py",
+APP = ("RiftDesk.pyw", "VERSION", "README.md", "START-HERE.md", "CUDA-SETUP.md", "RELEASE-NOTES-1.0.0.md", "THIRD-PARTY-NOTICES.md",
+       "app.py", "desktop.py", "studio.py", "diagnostics.py", "recovery.py", "storage_guard.py", "launcher/RiftDesk.ico", "launcher/RiftDesk.png", "engine.py", "latest.py", "pipeline.py", "rife_dependency.py",
+       "installed_updates.py", "notifications.py", "presence.py", "discord_presence.json", "anti_warp.py", "live_preview.py", "nvidia_rife.py", "vulkan_profile.py", "vulkan_stream.py", "vs_stream.py",
        "updates.py", "updates.json", "Samples/RiftDesk Demo 12fps.mp4")
 GITHUB_MAX = 2**31
 
@@ -66,23 +67,29 @@ def collect(payload, scratch):
             if path.is_file() and not {".git", "__pycache__"}.intersection(path.parts):
                 if path.is_symlink() or path.suffix in {".log", ".pyc"} or path.name.startswith("."):
                     raise ValueError(f"Unexpected dependency: {path.name}")
-                files[path.relative_to(payload).as_posix()] = path
+                name = path.relative_to(payload).as_posix()
+                # Legacy model data is intentionally excluded in this new build.
+                # The previous payload remains unmodified for reproducible rollback.
+                if name.startswith(("bin/dain/", "models/rife-v4.23/", "models/rife-v4.24/", "Practical-RIFE/")):
+                    continue
+                files[name] = path
+    files["bin/vulkan426/rift-anti-warp-timed.dll"] = ROOT / "bin/vulkan426/rift-anti-warp-timed.dll"
     expected = inventory()
     if set(files).difference(APP, {"verify_bundle.py"}) != set(expected):
         raise ValueError("Staging must match the approved dependency inventory.")
     required = ("bin/vulkan426/rift-vulkan.exe", "bin/vulkan426/rift-anti-warp.dll",
                 "bin/ffmpeg.exe", "bin/ffprobe.exe",
-                "bin/vulkan426/rife-ncnn-vulkan.exe", "bin/dain/dain-ncnn-vulkan.exe",
+                "bin/vulkan426/rife-ncnn-vulkan.exe",
                 "bin/vapoursynth/vspipe.exe", "bin/vapoursynth/imwri.dll",
-                "bin/vapoursynth/librife_windows_x86-64.dll", "Practical-RIFE/train_log/flownet.pkl")
+                "bin/vapoursynth/librife_windows_x86-64.dll")
     missing = sorted(set(required).difference(files))
     if missing:
         raise ValueError(f"Missing release dependencies: {missing}")
-    variants = ("23", "24", "25", "25-lite", "25-heavy", "26-large")
+    variants = ("25", "25-lite", "25-heavy", "26-large")
     models = {f"models/rife-v4.{variant}/flownet.{ext}" for variant in variants for ext in ("bin", "param")}
     if {name for name in files if name.startswith("models/")} != models or not all(
             f"bin/vulkan426/rife-v4.26/flownet.{ext}" in files for ext in ("bin", "param")):
-        raise ValueError("Expected RIFE 4.23 through 4.26 with six additional variants.")
+        raise ValueError("Expected RIFE 4.25 and 4.26 with four additional variants.")
     version = files["VERSION"].read_text().strip()
     config = scratch / "standalone.json"
     config.write_text(json.dumps(dict(version=version, vulkan_models=1 + len(variants))), encoding="ascii")
@@ -105,7 +112,21 @@ def collect(payload, scratch):
     return files
 
 
+def assembly_info(version):
+    """Keep installer registration, embedded VERSION and Windows PE metadata aligned."""
+    if not re.fullmatch(r"(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)",version) or any(int(n)>65534 for n in version.split(".")):
+        raise ValueError("Expected a stable Windows-compatible three-part version.")
+    return ('using System.Reflection;\n'
+            '[assembly: AssemblyTitle("RiftDesk")]\n'
+            '[assembly: AssemblyProduct("RiftDesk")]\n'
+            '[assembly: AssemblyDescription("RiftDesk frame interpolation")]\n'
+            f'[assembly: AssemblyVersion("{version}.0")]\n'
+            f'[assembly: AssemblyFileVersion("{version}.0")]\n'
+            f'[assembly: AssemblyInformationalVersion("{version}")]\n')
+
+
 def build(payload, exe, *, private_test=False):
+    if not private_test:raise SystemExit("Full dependency bundle is local-testing only. Use --private-test or build_public.py.")
     if sys.version_info[:2] != (3, 14) or sys.maxsize < 2**32 or sys.platform != "win32":
         raise SystemExit("Build with Windows x64 CPython 3.14 and Tcl/Tk.")
     exe.parent.mkdir(parents=True, exist_ok=True)
@@ -113,6 +134,8 @@ def build(payload, exe, *, private_test=False):
     with tempfile.TemporaryDirectory(dir=exe.parent) as stage:
         folder = Path(stage)
         files = collect(payload, folder)
+        metadata=folder / "AssemblyInfo.cs"
+        metadata.write_text(assembly_info(files["VERSION"].read_text(encoding="ascii").strip()), encoding="ascii")
         expected = inventory()
         rows = []
         total = 0
@@ -132,7 +155,7 @@ def build(payload, exe, *, private_test=False):
                         "/r:System.Drawing.dll", f"/win32icon:{HERE / 'RiftDesk.ico'}",
                         f"/resource:{HERE / 'RiftDesk.png'},Logo",
                         f"/resource:{table},Files", f"/out:{draft}",
-                        str(HERE / "Standalone.cs")], check=True)
+                        str(HERE / "Standalone.cs"), str(metadata)], check=True)
         with ZipFile(draft, "a", compression=ZIP_DEFLATED, compresslevel=4) as archive:
             for name, path in sorted(files.items()):
                 archive.write(path, name)

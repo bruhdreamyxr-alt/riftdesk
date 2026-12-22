@@ -3,6 +3,7 @@
 #include "rife_ops.h"
 #include "command.h"
 using namespace ncnn;
+extern thread_local float riftMaskSlope;
 static const char finalShader[] = R"glsl(
 #version 450
 #extension GL_EXT_shader_16bit_storage: require
@@ -11,7 +12,7 @@ layout(binding=1) readonly buffer Right { sfp rightRGB[]; };
 layout(binding=2) readonly buffer Previous { sfpvec4 motion[]; };
 layout(binding=3) readonly buffer Delta { sfpvec4 delta[]; };
 layout(binding=4) writeonly buffer Result { sfp result[]; };
-layout(push_constant) uniform parameter { int w; int h; int stride; int halfstride; } p;
+layout(push_constant) uniform parameter { int w; int h; int stride; int halfstride; float slope; } p;
 vec2 store2(vec2 x) { return unpackHalf2x16(packHalf2x16(x)); }
 vec3 store3(vec3 x) { return vec3(store2(x.xy),store2(x.zz).x); }
 vec3 rgb(int i, bool right) {
@@ -36,7 +37,7 @@ void main() {
     vec4 flow=vec4(motion[i])+vec4(vec4(delta[j])[k],vec4(delta[j+p.halfstride])[k],
         vec4(delta[j+2*p.halfstride])[k],vec4(delta[j+3*p.halfstride])[k]);
     float logit=vec4(delta[j+4*p.halfstride])[k];
-    float m=store2(vec2(1./(1.+exp(-logit)))).x;
+    float m=store2(vec2(1./(1.+exp(-logit*p.slope)))).x;
     float inv=store2(vec2(1.-m)).x;
     vec3 l=warp(vec2(q)+store2(flow.xy),false);
     vec3 r=warp(vec2(q)+store2(flow.zw),true);
@@ -68,15 +69,16 @@ public:
             const int scale=i==3 ? 2 : 1;
             const int pack=i<2 ? 1 : 4;
             if (b.w*scale!=a.w || b.h*scale!=a.h || (i!=3 && b.cstep!=a.cstep)
-                || b.c!=(i<2 ? 3 : i==2 ? 1 : 13) || b.elempack!=pack || b.elemsize!=2u*pack) return -1;
+                || (i==3 ? (b.c!=5 && b.c!=13) : b.c!=(i<2 ? 3 : 1)) || b.elempack!=pack || b.elemsize!=2u*pack) return -1;
         }
         auto& out=outputs[0];
         out.create(a.w,a.h,3,size_t(2),1,opt.blob_vkallocator);
         if (out.empty() || out.cstep!=a.cstep) return -100;
         auto bindings=inputs;
         bindings.push_back(out);
-        std::vector<vk_constant_type> shape(4);
+        std::vector<vk_constant_type> shape(5);
         shape[0].i=a.w; shape[1].i=a.h; shape[2].i=a.cstep; shape[3].i=inputs[3].cstep;
+        shape[4].f=riftMaskSlope;
         cmd.record_pipeline(kernel,bindings,{},shape,Mat(a.w,a.h,1,(void*)0));
         return 0;
     }

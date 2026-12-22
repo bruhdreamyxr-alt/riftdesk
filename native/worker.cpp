@@ -19,9 +19,14 @@
 #include "rife.h"
 #include "command.h"
 #include "pipeline.h"
+#include "ink_motion.h"
+#include "cadence.h"
 
 using namespace ncnn;
 using Bytes = std::vector<unsigned char>;
+// The layer records this value into the current command buffer, before the
+// asynchronous GPU submission. Set it for every prediction, even on reuse.
+thread_local float riftMaskSlope = 1.f;
 static void require(bool ok) { if (!ok) std::_Exit(3); }
 static void read_data(void* p, size_t n) { require(!n || fread(p,1,n,stdin)==n); }
 static void send_data(const void* p, size_t n) { require(fwrite(p,1,n,stdout)==n); }
@@ -91,6 +96,7 @@ struct Job {
     struct Output {
         Image a,b;
         Bytes rgb;
+        uint8_t tag=0;
         Mat readback;
         std::unique_ptr<VkCompute> cmd;
         std::future<int> done; // wait before releasing a command buffer on exceptions
@@ -100,6 +106,7 @@ struct Job {
     std::future<void> writing;
     size_t active=0, turn=0;
     int predictions=0;
+    bool cadence=false;
     Job(RIFE& model,int width,int height,int threads)
       : net(model),w(width),h(height),pw((w+63)/64*64),ph((h+63)/64*64),input(model),
         lookahead(prefetch_depth(w,h)) {
@@ -165,19 +172,22 @@ struct Job {
             pixels=std::make_shared<Bytes>(std::move(frame.rgb));
             --active;
         }
+        const uint8_t tag=frame.tag;
+        const bool tagged=cadence;
         pending.pop_front();
         // Keep all Vulkan ownership on this thread. Only immutable RGB bytes
         // cross to the pipe writer, and at most one write is in flight.
         if (writing.valid()) writing.get();
         if (lookahead) {
-            writing=std::async(std::launch::async,[pixels](){send_data(pixels->data(),pixels->size());});
-        } else send_data(pixels->data(),pixels->size());
+            writing=std::async(std::launch::async,[pixels,tag,tagged](){if(tagged)send_data(&tag,1);send_data(pixels->data(),pixels->size());});
+        } else {if(tagged)send_data(&tag,1);send_data(pixels->data(),pixels->size());}
     }
-    void output(Image left,Image right,float t) {
+    void output(Image left,Image right,float t,bool tracked,bool changed=false) {
         while(pending.size()>=6 || (t>0 && active>=lanes.size())) drain();
         pending.emplace_back();
         auto& out=pending.back();
         out.a=left;
+        out.tag=changed?1:0;
         if (t==0) return;
         out.b=right;
         prepare(left);
@@ -200,6 +210,9 @@ struct Job {
             lane.timestamp=t;
         }
         auto ex=lane.extractor(net);
+        // A slight increase in occlusion confidence limits double outlines
+        // at the corrected quarter steps. Midpoints use the original graph.
+        riftMaskSlope=tracked && t!=0.5f ? 1.30f : 1.f;
         require(!ex.input("in0",left->pixels) && !ex.input("in1",right->pixels) && !ex.input("in2",step));
         require(!ex.input("/encode/cnn3/ConvTranspose_output_0",left->features));
         require(!ex.input("/encode/cnn3_1/ConvTranspose_output_0",right->features));
@@ -278,21 +291,78 @@ struct Job {
             return frame;
         }
     };
+    void run_cadence(IWICImagingFactory* factory,const std::wstring& path,int n,int target,const Bytes& holds) {
+        const int factor=target/n;
+        require(target==factor*n && (factor==2 || factor==4));
+        const bool smooth=factor==4 && (holds[0]&2);
+        Inputs input_frames(*this,path,n);
+        auto cut=[&](int i){for(int s=1;s<factor;s++)if(holds[i*factor+s]&1)return true;return false;};
+        auto ordinary=[&](Image a,Image b,int i){
+            const bool same=a==b || *a->rgb==*b->rgb;
+            if(same)b=a;
+            int dx,dy;
+            const bool tracked=smooth && !same && !cut(i) && i+1<n &&ink_motion(a->rgb->data(),b->rgb->data(),w,h,&dx,&dy)!=NO_TRACK;
+            for(int k=0;k<factor;k++){
+                float t=float(k)/factor;
+                if(tracked)t+=0.20f*t*(1.f-t)*(1.f-2.f*t);
+                output(a,b,same || (holds[i*factor+k]&1) ? 0.f : t,tracked);
+            }
+        };
+        int i=0,read=0;
+        Image next=input_frames.take(factory);read++;
+        Image long_ref;
+        while(i<n){
+            std::vector<Image> group{next};
+            Image following=read<n?input_frames.take(factory):Image{};if(following)read++;
+            // The fifth repeated drawing is a deliberate long hold: never retime it.
+            while(following && group.size()<5 && !cut(i+int(group.size())-1) && cadence_repeat(group[0]->rgb->data(),following->rgb->data(),w,h)){
+                group.push_back(following);following=read<n?input_frames.take(factory):Image{};if(following)read++;
+            }
+            const int len=int(group.size());
+            bool blocked=long_ref && cadence_repeat(long_ref->rgb->data(),group[0]->rgb->data(),w,h);
+            if(!blocked)long_ref.reset();
+            if(len>=5)long_ref=group[0];
+            if(!blocked && len>1 && len<=4 && following && !cut(i+len-1)){
+                for(int k=0;k<len*factor;k++)output(group[0],following,float(k)/(len*factor),false,k>0);
+            }else{
+                for(int k=0;k<len;k++)ordinary(group[k],k+1<len?group[k+1]:following?following:group[k],i+k);
+            }
+            i+=len;
+            next=following;
+        }
+        require(read==n);
+        while(!pending.empty())drain();
+        if(writing.valid())writing.get();
+        uint32_t summary[2]={0x52444631u,(uint32_t)predictions};send_data(summary,sizeof(summary));fflush(stdout);
+    }
     void run(IWICImagingFactory* factory,const std::wstring& path,int n,int target,const Bytes& holds) {
+        cadence=(holds[0]&4)!=0;
+        if(cadence){run_cadence(factory,path,n,target,holds);return;}
         Inputs inputs(*this,path,n);
         Image left=inputs.take(factory);
         int j=0;
         const double scale=double(n)/target;
+        // The first output is always the original. Bit 1 requests phase
+        // correction for this job only, including with a warm worker.
+        const bool smooth=target==4*n && (holds[0]&2);
         for(int i=0;i<n;++i) {
             Image right=i+1<n ? inputs.take(factory) : left;
             const bool same=(left==right || *left->rgb==*right->rgb);
             if(same) right=left;
+            int dx,dy;
+            const bool tracked=smooth && !same && !holds[4*i+1] && !holds[4*i+3]
+                && ink_motion(left->rgb->data(),right->rgb->data(),w,h,&dx,&dy)!=NO_TRACK;
             while(j<target) {
                 float position=float(j*scale);
                 // Cut holds follow the rational output grid, even when float rounds up.
                 bool next=holds[j] ? int64_t(j)*n>=int64_t(i+1)*target : position>=i+1;
                 if(next && i+1<n) break;
-                output(left,right,same || holds[j] ? 0.f : position-i);
+                float t=position-i;
+                // On tracked drawings RIFE can under-travel near each endpoint.
+                // Adjust the network input symmetrically, keeping the source,
+                // midpoint, presentation timestamps and duration unchanged.
+                if(tracked) t+=0.20f*t*(1.f-t)*(1.f-2.f*t);
+                output(left,right,same || holds[j] ? 0.f : t,tracked);
                 ++j;
             }
             left=right;

@@ -172,7 +172,7 @@ def probe(ffprobe: str, source: Path, cancelled=lambda: False) -> dict:
         raise ValueError("Choose a nonempty local video.")
     columns = ("stream=index,codec_type,codec_name,width,height,r_frame_rate,avg_frame_rate,"
                "time_base,start_time,nb_frames,duration,duration_ts,pix_fmt,sample_aspect_ratio,"
-               "color_range,color_space,color_primaries,color_transfer,chroma_location,field_order:stream_disposition=attached_pic:"
+               "color_range,color_space,color_primaries,color_transfer,chroma_location,field_order,sample_rate,channels:stream_disposition=attached_pic:"
                "stream_side_data=rotation:format=format_name,duration,start_time")
     args = [str(ffprobe), "-hide_banner", "-v", "error", *_VIDEO_INPUT,
             "-max_pixels", str(_PIXELS), "-threads", "1", "-show_entries", columns, "-of", "json", str(src)]
@@ -262,6 +262,7 @@ def probe(ffprobe: str, source: Path, cancelled=lambda: False) -> dict:
         "color_transfer": video.get("color_transfer"),
         "audio_index": int(audio["index"]) if audio else None,
         "audio_codec": (audio or {}).get("codec_name", ""), "audio_duration": _duration(audio or {}),
+        "audio_sample_rate": (audio or {}).get("sample_rate",0), "audio_channels": (audio or {}).get("channels",0),
         "video_offset": video_start - origin, "audio_offset": audio_start - video_start,
         "sar": str(sar), "vfr": irregular, "hdr": hdr, "interlaced": interlaced, "warnings": warnings,
     }
@@ -602,7 +603,10 @@ def decode(ffmpeg: str, source: Path, frames_dir: Path, info: dict, quality: str
         if not 0 <= preview < info["duration"]:
             raise ValueError("Choose a preview start within the video.")
         seek = ["-ss", f"{preview + info['video_offset']:.9f}"]
-        limit = min(limit, max(2, round(3 * rate)))
+        seconds = info.get("preview_seconds", 3.0)
+        if not isinstance(seconds,(int,float)) or not math.isfinite(seconds) or not 0.1 <= seconds <= 3.0:
+            raise ValueError("Choose a preview duration from 0.1 to 3 seconds.")
+        limit = min(limit, max(2, round(seconds * rate)))
         estimate = min(estimate, limit)
     if estimate > limit + 1:
         raise ValueError(f"This export would exceed the frame limit. Use a clip of about {limit / float(rate):.1f} seconds or less.")

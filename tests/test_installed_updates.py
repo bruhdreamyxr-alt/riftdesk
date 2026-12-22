@@ -23,7 +23,7 @@ class InstalledUpdateTests(unittest.TestCase):
         self.root = Path(temp.name).resolve()
         self.exe = self.root / "RiftDesk.exe"
         self.exe.write_bytes(b"current")
-        self.enterContext(patch.dict(os.environ, RIFTDESK_PORTABLE_EXE=str(self.exe)))
+        self.enterContext(patch.dict(os.environ, RIFTDESK_PORTABLE_EXE=str(self.exe), RIFTDESK_TEST_BUILD="1", RIFTDESK_PRIVATE_UPDATES="1"))
         (self.root / "VERSION").write_text("0.8.0")
         buf = io.BytesIO()
         with ZipFile(buf, "w") as package:
@@ -40,6 +40,35 @@ class InstalledUpdateTests(unittest.TestCase):
     def stage(self, data=None):
         with patch.object(updater, "_public", return_value=io.BytesIO(data or self.contents)):
             return updater.stage_update(self.root, self.offer(), lambda *_: None, lambda: False)
+
+    def test_public_update_only_anonymous_metadata_and_manual_link(self):
+        with patch.dict(os.environ, RIFTDESK_TEST_BUILD="0", RIFTDESK_PRIVATE_UPDATES="0"):
+            offer=self.offer()
+            self.assertTrue(offer.manual_only)
+            self.assertEqual(offer.release_url, updater.RELEASE_PAGE+"/tag/v0.9.0")
+            for code in (401,403,404,429):
+                with patch.object(updater,"_public",side_effect=HTTPError("",code,"",{},None)), patch.object(updater,"_gh") as gh:
+                    if code==404:self.assertIsNone(updater.check_for_update(self.root))
+                    else:
+                        with self.assertRaises(ValueError):updater.check_for_update(self.root)
+                    gh.assert_not_called()
+            with patch.object(updater,"_download") as download, self.assertRaisesRegex(ValueError,"manual-only"):
+                updater.stage_update(self.root,offer,lambda *_:None,lambda:False)
+            download.assert_not_called()
+            plan=updater.Plan(self.exe,self.root/".rift-update-fake.exe",offer,"abc")
+            with patch.object(updater.subprocess,"run") as run, patch.object(updater.subprocess,"Popen") as popen:
+                with self.assertRaisesRegex(ValueError,"manual-only"):updater.schedule_install(plan)
+                with self.assertRaisesRegex(ValueError,"manual-only"):updater._replace(plan)
+                run.assert_not_called();popen.assert_not_called()
+        self.assertEqual(self.exe.read_bytes(),b"current")
+
+    def test_public_redirect_rejects_non_github(self):
+        handler=updater._ReleaseRedirect()
+        from urllib.request import Request
+        for url in ("http://api.github.com/x","https://evil.test/x","https://api.github.com.evil.test/x",
+                    "https://evil.test@api.github.com/x","file:///tmp/x"):
+            with self.assertRaises(ValueError):
+                handler.redirect_request(Request("https://api.github.com/x"),None,302,"",{},url)
 
     def test_private_repo_falls_back_to_cli(self):
         response = SimpleNamespace(returncode=0, stdout=json.dumps(self.data).encode())
@@ -60,6 +89,12 @@ class InstalledUpdateTests(unittest.TestCase):
         self.data["assets"][0].pop("digest")
         with self.assertRaisesRegex(ValueError, "SHA-256"):
             self.offer()
+
+    def test_major_release_offers_to_older_build_and_not_to_itself(self):
+        self.data["tag_name"]="v1.0.0"
+        self.assertEqual(self.offer().version,"1.0.0")
+        (self.root/"VERSION").write_text("1.0.0")
+        self.assertIsNone(self.offer())
 
     def test_cancel_discard_size_hash_and_version(self):
         with self.assertRaises(InterruptedError):

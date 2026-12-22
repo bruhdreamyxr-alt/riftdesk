@@ -6,11 +6,16 @@ from dataclasses import dataclass
 from fractions import Fraction
 from contextlib import suppress
 import math
+import hashlib
+import stat
+import json
+import re
 from importlib import import_module
 from importlib.util import find_spec
 import os
 from pathlib import Path
 import queue
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -19,12 +24,20 @@ import time
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 
+from notifications import WindowsNotifications, configure_windows_identity
+from diagnostics import Diagnostics, classify_error
+from recovery import fingerprint_source, source_matches, record_options, SAMPLE_BYTES
+from storage_guard import estimate_storage, check_space, check_free_floor, human_bytes, StorageError
+try:
+    from presence import DiscordPresence
+except ImportError:
+    DiscordPresence = None  # Optional integration; a missing helper must not stop interpolation.
 from app import ALLOWED_EXT, CONTROL, MAX_ACTIVE, MAX_BYTES, ROOT, TERMINAL, App, clean_error
-from pipeline import _match_format, display_rgb, probe, output_frames, export_suffix, avi_frame_bytes
+from pipeline import _match_format, display_rgb, probe, output_frames, export_suffix, avi_frame_bytes, FACTORS
 from live_preview import LivePreview
 
 from studio import (Studio, BG, PANEL, BORDER, TEXT, MUTED, ACCENT, LIVE,
-                    GOOD, WARN, BAD)
+                    GOOD, WARN, BAD, INK, CARD, SMALL, _blend, read_presence_preference, save_presence_preference, appearance_path)
 STATUS = {
     "queued": "Queued", "probing": "Analyzing", "decoding": "Decoding",
     "interpolating": "Interpolating", "encoding": "Encoding", "done": "Complete",
@@ -42,6 +55,32 @@ class ClipRate:
     matches_source: bool = False
     native_avi: bool = False
     frame_bytes: int = 0
+    width: int = 0
+    height: int = 0
+    info: dict | None = None
+
+
+def predicted_render(clips, outputs, preset):
+    """Output estimates from probed source metadata, not a guessed render rate."""
+    if not clips or len(clips)!=len(outputs) or not all(o > 0 for o in outputs):
+        return ("—", "—", "—")
+    sizes = set()
+    for clip in clips:
+        w,h=clip.width,clip.height
+        if not w or not h:
+            sizes.add(None)
+            continue
+        if preset not in {"Match source","RGB AVI","Lossless RGB"}:
+            w,h=w+w%2,h+h%2  # lossy H.264 encodes use the pipeline's even padding
+        sizes.add((w,h))
+    resolution = ("—" if None in sizes else "Mixed sizes" if len(sizes)>1 else
+                  f"{next(iter(sizes))[0]} × {next(iter(sizes))[1]}")
+    if any(not r.frames for r in clips):
+        return resolution,"—","—"
+    counts = [output_frames(r.frames, r.source, out) for r,out in zip(clips,outputs)]
+    duration = sum(float(n/out) for n,out in zip(counts,outputs))
+    formatted = f"{duration:.3f}s" if duration < 10 else f"{duration:.2f}s" if duration < 60 else clock(duration)
+    return resolution, f"{sum(counts):,}", formatted
 
 
 def allowed_factors(tool_state, model):
@@ -56,6 +95,109 @@ def display_range(rates):
     low, high = min(rates), max(rates)
     start = fps(float(low))
     return start if low == high else start + "–" + fps(float(high))
+
+
+# Desktop-only recommendation order. Keep the internal render registry stable
+# for existing jobs, CLI compatibility, and previously tested dependency files.
+_HIDDEN_PICKER_MODELS = frozenset({"rife-v4.23", "rife-v4.24", "dain", "v426cuda", "v426trt"})
+_PICKER_MODELS = (
+    ("v426", "RIFE 4.26 · NCNN / Vulkan (recommended)"),
+    ("rife-v4.26-large", "RIFE 4.26 Large · NCNN / Vulkan"),
+    ("rifevs", "RIFE 4.26 · NCNN / VapourSynth"),
+    ("rife-v4.25", "RIFE 4.25 · NCNN / Vulkan"),
+    ("rife-v4.25-heavy", "RIFE 4.25 Heavy · NCNN / Vulkan"),
+    ("rife-v4.25-lite", "RIFE 4.25 Lite · NCNN / Vulkan (fast)"),
+    ("v46", "RIFE 4.6 · External NCNN / Vulkan"),
+)
+
+
+def ranked_models(models):
+    """Recommended choices first; unavailable setups last, never legacy choices."""
+    rank = {key: i for i, (key, _) in enumerate(_PICKER_MODELS)}
+    labels = dict(_PICKER_MODELS)
+    visible = [m for m in models if m["id"] not in _HIDDEN_PICKER_MODELS]
+    visible.sort(key=lambda m: (not m["available"], rank.get(m["id"], len(rank)), m["id"]))
+    return {labels.get(m["id"], f'{m["label"]} · {m["backend"]}') +
+            ("" if m["available"] else " [setup]"): m for m in visible}
+
+
+_PRESET_FORMATS=("Match source","Compatible MP4","RGB AVI","Fast","Balanced","High","Lossless RGB")
+
+
+def preset_path():
+    return appearance_path().with_name("interpolation-presets.json")
+
+
+def checked_preset_name(value):
+    if not isinstance(value,str):
+        raise ValueError("Enter a preset name.")
+    name=value.strip()
+    if not 1<=len(name)<=48 or any(ord(c)<32 for c in name):
+        raise ValueError("Use a preset name of 1 to 48 characters.")
+    return name
+
+
+def checked_preset(data):
+    if not isinstance(data,dict):
+        raise ValueError("Invalid preset.")
+    fields=("model","mode","factor","target","quality","audio","protect_cuts","anti_warp","cadence")
+    if set(data)!=set(fields):
+        raise ValueError("Preset fields are missing or unsupported.")
+    if not isinstance(data["model"],str) or data["model"] not in {k for k,_ in _PICKER_MODELS} or data["quality"] not in _PRESET_FORMATS:
+        raise ValueError("Preset model or export format is unsupported.")
+    if type(data["factor"]) is not int or data["factor"] not in FACTORS or data["mode"] not in ("factor","fps"):
+        raise ValueError("Preset multiplier is unsupported.")
+    target=data["target"]
+    if not isinstance(target,str) or not re.fullmatch(r"[0-9]{1,3}(?:\.[0-9]{1,3})?",target) or not 1<=Fraction(target)<=480:
+        raise ValueError("Preset FPS must be 1–480 with up to three decimal places.")
+    if data["mode"]=="fps" and data["model"]=="rifevs":
+        raise ValueError("Custom FPS requires a Vulkan model.")
+    if any(type(data[key]) is not bool for key in fields[5:]):
+        raise ValueError("Invalid preset toggle values.")
+    if data["cadence"] and (data["model"]!="v426" or data["mode"]!="factor" or
+                            data["factor"] not in (2,4) or not data["protect_cuts"]):
+        raise ValueError("Smooth holds is unavailable for those preset settings.")
+    return {k:data[k] for k in fields}
+
+
+def load_presets(path=None):
+    path=path or preset_path()
+    try:
+        value=json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return {}
+    except (OSError,ValueError,UnicodeError) as exc:
+        raise ValueError("Saved presets could not be read. The file was left untouched.") from exc
+    if not isinstance(value,dict) or value.get("version")!=1 or not isinstance(value.get("presets"),dict):
+        raise ValueError("Unrecognized preset file. It was left untouched.")
+    if len(value["presets"])>32:
+        raise ValueError("Too many presets in the file. It was left untouched.")
+    records={}
+    normalized=set()
+    for name,data in value["presets"].items():
+        key=checked_preset_name(name)
+        if key.casefold() in normalized:raise ValueError("Duplicate preset names.")
+        normalized.add(key.casefold());records[key]=checked_preset(data)
+    return records
+
+
+def write_presets(records,path=None):
+    path=path or preset_path()
+    if len(records)>32:raise ValueError("Save up to 32 interpolation presets.")
+    normalized={}
+    for name,data in records.items():
+        name=checked_preset_name(name)
+        if any(k.casefold()==name.casefold() for k in normalized):raise ValueError("Duplicate preset name.")
+        normalized[name]=checked_preset(data)
+    path.parent.mkdir(parents=True,exist_ok=True)
+    temp=None
+    try:
+        with tempfile.NamedTemporaryFile(mode="w",prefix=".presets-",dir=path.parent,delete=False,encoding="utf-8") as out:
+            temp=Path(out.name);json.dump({"version":1,"presets":normalized},out,indent=2)
+        os.replace(temp,path)
+    finally:
+        if temp:
+            with suppress(OSError):temp.unlink(missing_ok=True)
 
 
 def parse_args(argv=None):
@@ -95,27 +237,49 @@ def video_size(path: Path) -> int:
     return n
 
 
+def _stage_identity(info):
+    if not stat.S_ISREG(info.st_mode) or getattr(info,"st_file_attributes",0) & getattr(stat,"FILE_ATTRIBUTE_REPARSE_POINT",0x400):
+        raise ValueError("Choose a regular local source video.")
+    return info.st_dev,info.st_ino,info.st_size,info.st_mtime_ns
+
+
+def _stage_sample(stream,length):
+    digest=hashlib.sha256();end=max(0,length-SAMPLE_BYTES)
+    for offset in sorted({0,end//2,end}):
+        stream.seek(offset);block=stream.read(min(SAMPLE_BYTES,length-offset))
+        if len(block)!=min(SAMPLE_BYTES,length-offset):raise ValueError("The source changed while importing.")
+        digest.update(offset.to_bytes(8,"little"));digest.update(block)
+    stream.seek(0)
+    return digest.hexdigest()
+
+
 def stage_local(path, job, length, callback, cancelled=None):
-    with path.open("rb") as source, job.input.open("xb") as dest:
-        if os.fstat(source.fileno()).st_size != length:
+    initial=_stage_identity(path.lstat())
+    expected=getattr(job,"recovery_fingerprint",None)
+    with path.open("rb") as source:
+        opened=_stage_identity(os.fstat(source.fileno()))
+        if opened!=initial or opened[2]!=length or (expected and (opened[2]!=expected["size"] or opened[3]!=expected["mtime_ns"] or _stage_sample(source,length)!=expected["sample_sha256"])):
             raise ValueError("The source changed while importing. Try adding it again.")
-        remaining, updated = length, 0.0
-        while remaining:
-            if job.cancel.is_set() or (cancelled and cancelled()):
-                raise InterruptedError("Import cancelled.")
-            part = source.read(min(remaining, 1024 * 1024))
-            if not part:
-                raise ValueError("The source ended early. Try adding it again.")
-            dest.write(part)
-            remaining -= len(part)
-            now = time.monotonic()
-            if now - updated >= .25:
-                callback(100 * (length - remaining) / length)
-                updated = now
-        if job.cancel.is_set() or (cancelled and cancelled()):
-            raise InterruptedError("Import cancelled.")
-        if source.read(1) or os.fstat(source.fileno()).st_size != length:
-            raise ValueError("The source changed while importing. Try adding it again.")
+        with job.input.open("x+b") as dest:
+            remaining,updated=length,0.0
+            next_check=0.0
+            while remaining:
+                if job.cancel.is_set() or (cancelled and cancelled()):raise InterruptedError("Import cancelled.")
+                if time.monotonic()>=next_check:
+                    check_free_floor(job.input.parent,getattr(job,"destination",None) or job.input.parent)
+                    next_check=time.monotonic()+.5
+                part=source.read(min(remaining,1024*1024))
+                if not part:raise ValueError("The source ended early. Try adding it again.")
+                dest.write(part);remaining-=len(part);job.storage_source_remaining=remaining
+                now=time.monotonic()
+                if now-updated>=.25:callback(100*(length-remaining)/length);updated=now
+            if job.cancel.is_set() or (cancelled and cancelled()):raise InterruptedError("Import cancelled.")
+            if source.read(1) or _stage_identity(os.fstat(source.fileno()))!=initial or _stage_identity(path.lstat())!=initial:
+                raise ValueError("The source changed while importing. Try adding it again.")
+            if expected:
+                dest.flush()
+                if _stage_sample(dest,length)!=expected["sample_sha256"] or _stage_sample(source,length)!=expected["sample_sha256"]:
+                    raise ValueError("The copied source does not match the approved fingerprint.")
 
 
 def open_path(path: Path):
@@ -185,6 +349,24 @@ class Desktop(Studio):
         self.live_frame = self.live_key = None
         self.preview_paused = False
         self.events = queue.SimpleQueue()
+        self.diagnostics = Diagnostics()
+        self.diagnostics.record("startup","started")
+        self._diag_seen = {}
+        self._diag_data = None
+        self._diag_pending = False
+        self.notifications = WindowsNotifications(root.winfo_id)
+        self.presence = None
+        if DiscordPresence is not None:
+            with suppress(Exception):
+                self.presence = DiscordPresence()
+        self.presence_preference = bool(not getattr(args,"smoke_ui",False) and read_presence_preference())
+        self.presence_opted_in = False
+        self.presence_save_warning = ""
+        self._presence_last = None
+        self._notified_jobs = set()
+        self._notified_release = set()
+        self._auto_update_after = None
+        self._auto_update_running = False
         self.stop_import = threading.Event()
         self.importer = None
         self.import_job = None
@@ -193,7 +375,8 @@ class Desktop(Studio):
         self.installing = False
         self.update_operation = None
         self.standalone = (ROOT / "standalone.json").is_file()
-        self.update_helper = "installed_updates" if self.standalone else "updates"
+        self.public_setup = bool(getattr(app,"public_setup",False))
+        self.update_helper = "installed_updates" if self.standalone or self.public_setup else "updates"
         self.stop_setup = threading.Event()
         self.closing = False
         self.selected = []
@@ -221,7 +404,11 @@ class Desktop(Studio):
         self.model = tk.StringVar()
         self.filter = tk.StringVar(value="All jobs")
         self.path_label = tk.StringVar()
-        root.title("RiftDesk · Frame interpolation" + (" · Private test" if os.getenv("RIFTDESK_TEST_BUILD") else ""))
+        title="RiftDesk"
+        with suppress(OSError,ValueError,ImportError):
+            from updates import app_version
+            title += " " + app_version(ROOT)
+        root.title(title + " · Frame interpolation" + (" · Private test" if os.getenv("RIFTDESK_TEST_BUILD") else ""))
         root.configure(bg=BG)
         sw, sh = root.winfo_screenwidth(), root.winfo_screenheight()
         root.geometry(f"{min(1210, max(850, sw-80))}x{min(790, max(580, sh-105))}")
@@ -240,12 +427,24 @@ class Desktop(Studio):
         if os.name == "nt":
             with suppress(tk.TclError):
                 root.iconbitmap(default=str(ROOT / "launcher" / "RiftDesk.ico"))
+        if not getattr(args,"smoke_ui",False):
+            app.open_recovery(appearance_path().with_name("queue-recovery.json"))
         self.build()
         self.scan()
+        self.update_recovery_banner()
+        if app.recovery_records or app.recovery_warning:
+            self.show_workspace("Render queue")
+        self.diagnostics.record("startup","ready")
         self.factor.trace_add("write", lambda *_e: self.control_state())
         self.target.trace_add("write", lambda *_e: self.control_state())
         root.bind("<FocusIn>", self.refresh_focus, add="+")
+        if self.presence_preference and self.presence is not None and self.presence.available:
+            self._set_presence_runtime(True)
         self.tick()
+        if self.public_setup and not getattr(args,"smoke_ui",False) and not (app.ffmpeg and app.ffprobe and app.vulkan426):
+            root.after(250,self.setup)
+        if not getattr(args, "smoke_ui", False):
+            self._schedule_update_check(12000)
 
     def sample_video(self):
         self.set_input_files([ROOT / "Samples" / "RiftDesk Demo 12fps.mp4"])
@@ -299,6 +498,7 @@ class Desktop(Studio):
                 return
             image = None
             try:
+                if self.public_setup:self.app.validate_public_tools(media_only=True)
                 with tempfile.TemporaryDirectory(prefix="rift-poster-") as folder:
                     args = ["-filter_threads", "1", *_VIDEO_INPUT, "-max_pixels", str(_PIXELS),
                             "-threads", "2", "-ss", str(min(1., info["duration"]*.12)),
@@ -350,34 +550,7 @@ class Desktop(Studio):
         return window, top, body, footer
 
     def advanced(self):
-        old = getattr(self, "advanced_window", None)
-        if old and old.winfo_exists():
-            old.lift()
-            old.focus_set()
-            return
-        w, _, body, footer = self._settings_dialog(
-            "Settings", "Changes apply to new renders and previews.", 306)
-        self.advanced_window = w
-        body.columnconfigure(0, weight=1)
-        body.rowconfigure((0, 3), weight=1)
-        self.label(body, "Graphics processor", ("Segoe UI Semibold", -15)).grid(
-            row=0, column=0, sticky="sw")
-        self.label(body, "Use Auto unless you need a specific GPU.", ("Segoe UI", -13), MUTED).grid(
-            row=1, column=0, sticky="nw", pady=(2, 0))
-        self.gpu_box = ttk.Combobox(body, textvariable=self.gpu, state="readonly",
-                                    values=("Auto",) + tuple(str(i) for i in range(16)),
-                                    font=("Segoe UI", -14), width=13, height=10)
-        self.gpu_box.grid(row=0, column=1, rowspan=2, sticky="se")
-        self.gpu_box.bind("<<ComboboxSelected>>", lambda _event: self.control_state())
-        tk.Frame(body, height=1, bg=BORDER).grid(row=2, column=0, columnspan=2, sticky="ew", pady=(16, 0))
-        self.label(body, "Output folder", ("Segoe UI Semibold", -15)).grid(
-            row=3, column=0, columnspan=2, sticky="sw")
-        # Let the user select and copy even a very long path. The actual
-        # folder picker lives only in the main render panel.
-        tk.Entry(body, textvariable=self.path_label, state="readonly", readonlybackground=PANEL,
-                 fg=MUTED, relief="flat", highlightthickness=0, font=("Segoe UI", -13)).grid(
-            row=4, column=0, columnspan=2, sticky="ew", pady=(4, 16))
-        self.action(footer, "Done", w.destroy, True).pack(side="right")
+        self.show_workspace("Settings")
         self.gpu_box.focus_set()
 
     def factors(self):
@@ -401,6 +574,8 @@ class Desktop(Studio):
 
     def _select_files(self, files):
         self.selected = list(dict.fromkeys(map(Path, files)))
+        if self.selected:
+            self.show_workspace("Interpolation")
         n = len(self.selected)
         text = self.selected[0].name if n == 1 else f"{n} videos selected" if n else "Choose one or more videos"
         self.clip_label.configure(text=text[:85], fg=TEXT if n else MUTED)
@@ -436,6 +611,7 @@ class Desktop(Studio):
                     return
                 try:
                     video_size(path)
+                    if self.public_setup:self.app.validate_public_tools(media_only=True)
                     info = probe(ffprobe, path, cancelled=cancelled.is_set)
                     if path == files[0] and info.get("width") and info.get("height"):
                         poster_info = (path,info)
@@ -444,7 +620,8 @@ class Desktop(Studio):
                         bool(info.get("vfr")), bool(info.get("hdr")), float(info.get("duration", 0)),
                         matches_source=bool(_match_format(info)),
                         native_avi=export_suffix(info, "match source") == ".avi",
-                        frame_bytes=avi_frame_bytes(info.get("width", 0), info.get("height", 0)))
+                        frame_bytes=avi_frame_bytes(info.get("width", 0), info.get("height", 0)),
+                        width=info.get("width",0), height=info.get("height",0),info=info)
                 except InterruptedError:
                     return
                 except (OSError, RuntimeError, KeyError, ValueError, OverflowError, ZeroDivisionError) as exc:
@@ -488,8 +665,10 @@ class Desktop(Studio):
             note = "Reading video…"
         elif error:
             note = error
+        elif not self.tool_state.get("ffmpeg"):
+            note = "FFmpeg is unavailable. Open Settings → Manage tools & updates."
         elif not model.get("available"):
-            note = "This model needs setup. Open Setup to check its requirements."
+            note = "This model needs setup. Open Settings → Manage tools & updates."
         elif not clips:
             note = ("Add a video to render at 2× with Match source." if factor == 2 and preset == "Match source"
                     else "Add a video to see the output frame rate.")
@@ -532,11 +711,33 @@ class Desktop(Studio):
         self.export_format.configure(text=("AVI" if preset == "RGB AVI" else
             "MP4" if preset != "Match source" else " / ".join(sorted(formats)) or "Auto"))
         source_text, output_text = display_range(src), display_range(out)
+        # The estimate is always separate from the target editor, including custom FPS.
         for label, value in ((self.rate_source, source_text), (self.rate_output, output_text)):
-            size = -14 if len(value)>11 else -17 if len(value)>7 else -21
+            size = -10 if len(value)>9 else -12 if len(value)>5 else -15
             label.configure(font=("Segoe UI Semibold",size))
         self.rate_source.configure(text=source_text)
         self.rate_output.configure(text=output_text, fg=BAD if invalid and out else ACCENT)
+        clips = [self.preview_results.get(p) for p in self.selected]
+        complete = bool(clips) and all(isinstance(r, ClipRate) for r in clips) and not self.preview_pending
+        # Preserve source and target rate visibility even in the invalid state,
+        # but don't pretend an invalid selection can yield an output.
+        resolution, frames, duration = predicted_render(clips,out,preset) if complete and not invalid else ("—","—","—")
+        self.estimate_state.configure(text=("Reading clip…" if self.preview_pending else
+                                     "Check motion settings" if invalid else
+                                     f"{len(clips)} clips · estimate" if complete and len(clips)>1 else
+                                     "Estimated output" if complete else "Add a clip"))
+        self.estimate_resolution.configure(text=resolution,font=("Segoe UI Semibold",-13 if len(resolution)>11 else -16))
+        self.estimate_frames.configure(text=frames)
+        self.estimate_duration.configure(text=duration)
+        if complete and not invalid and all(c.info for c in clips):
+            try:
+                model=self.models.get(self.model.get(),{}).get("id")
+                plans=[estimate_storage(c.info,self.current_factor() or 2,preset.lower(),target_fps=o,
+                    audio=self.audio.get(),output_suffix=export_suffix(c.info,preset.lower())) for c,o in zip(clips,out)]
+                estimate=sum(p.output_estimate_bytes for p in plans)
+                peak=max(p.decoded_bytes+(0 if model=="rifevs" or (model=="v426" and (not self.public_setup or self.app.public_native)) else p.rendered_bytes) for p in plans)
+                note=f"Export est. {human_bytes(estimate)} | scratch est. {human_bytes(peak)} | 1 GiB reserve. " + note
+            except (ValueError,KeyError,TypeError,OverflowError):pass
         self.rate_note.configure(text=note[:150], fg=BAD if invalid else MUTED)
         self.rate_details_button.configure(state="normal" if self.preview_results else "disabled")
         self.fill_rate_details()
@@ -666,13 +867,15 @@ class Desktop(Studio):
         self.tool_state = state
         preferred = next((m["id"] for title, m in self.models.items()
                           if title == self.model.get() and m["available"]), state["defaultModel"])
-        self.models = {f'{m["label"]} · {m["backend"]}' + ("" if m["available"] else " (setup)"): m
-                       for m in state["models"]}
+        self.models = ranked_models(state["models"])
+        # The desktop setup inventory should match the available picker, while
+        # the application backend retains its stable compatibility registry.
+        self.tool_state = dict(state, models=list(self.models.values()))
         chosen = next((s for s, m in self.models.items() if m["id"] == preferred and m["available"]), None)
         selection = (chosen or next((s for s, m in self.models.items() if m["available"]), None)
                      or next((s for s, m in self.models.items() if m["id"] == preferred), None)
                      or next(iter(self.models), ""))
-        self.inline_model.configure(values=tuple(self.models))
+        self.inline_model.configure(values=tuple(self.models), height=min(10, max(1, len(self.models))))
         self.model.set(selection)
         self.path_label.set(str(self.app.output))
         if self.selected:
@@ -683,10 +886,17 @@ class Desktop(Studio):
         return bool(self.importer and self.importer.is_alive())
 
     def control_state(self):
+        if getattr(self,"_applying_preset",False):
+            return
         model = self.models.get(self.model.get(), {})
-        missing = not self.tool_state.get("ffmpeg") or not model.get("available")
+        invalid_provider=bool(self.public_setup and getattr(self.app,"provider_invalid",False))
+        missing = invalid_provider or not self.tool_state.get("ffmpeg") or not model.get("available")
         self.ready_label.configure(text="●  Setup needed" if missing else "●  Tools ready",
                                    fg=WARN if missing else GOOD)
+        self.encoding_preset_label.configure(text=self.preset.get())
+        self.encoding_audio_label.configure(text="Preserve audio" if self.audio.get() else "Video only")
+        self.encoding_summary.configure(text=f"Export · {self.preset.get()}" +
+                                        (" · audio" if self.audio.get() else " · no audio"))
         self.device_label.configure(text="GPU · " + self.gpu.get())
         self.sync_stage()
         folder = self.app.output
@@ -699,17 +909,25 @@ class Desktop(Studio):
             if self.current_factor() not in factors and self.factor.get() != "FPS":
                 self.factor.set(f"{factors[0]}×")
         self.rate_controls(factors)
-        self.set_anti_warp_available(not missing and model.get("id") == "v426"
-                                     and self.current_factor() == 2 and self.gpu.get() != "-1")
+        native_options = (not missing and model.get("id") == "v426"
+                          and self.current_factor() in (2, 4) and self.gpu.get() != "-1")
+        helper_ok=not self.public_setup or self.app.public_antiwarp
+        native_ok=not self.public_setup or self.app.public_native
+        self.set_anti_warp_available(not missing and helper_ok)
+        self.set_cadence_available(native_options and self.protect_cuts.get() and native_ok)
+        if self.public_setup and not helper_ok:self.anti_warp_toggle.configure(text="Anti-warp (helper unavailable)")
+        if self.public_setup and not native_ok:self.cadence_toggle.configure(text="Smooth holds (helper unavailable)")
         invalid = self.update_rates()
+        if invalid_provider:self.rate_note.configure(text="Approved tools changed. Recheck local tools in Settings.",fg=BAD)
         importing = self.is_importing()
         with self.app.lock:
             working = any(j.status not in TERMINAL for j in self.app.jobs.values())
-        self.go.configure(state="disabled" if missing or importing or self.preview_pending or invalid
+        self.go.configure(state="disabled" if missing or importing or self.preview_pending or invalid or self.recovery_blocked()
                           or self.setup_worker or self.comparison or self.closing or not self.selected else "normal",
                           text="Importing…" if importing else "Inspecting…" if self.preview_pending else
                           f"Queue {len(self.selected)} renders" if len(self.selected) > 1 else
                           "Add to queue" if working and self.selected else "Start render")
+        self.go.configure(image="" if self.go.instate(["disabled"]) else self.icon("play",INK,17))
         self.pick.configure(state="disabled" if importing or self.closing else "normal")
         self.dest.configure(state="disabled" if importing or working or self.closing else "normal")
         self.clear.configure(state="disabled" if importing else "normal")
@@ -763,11 +981,151 @@ class Desktop(Studio):
             return Fraction(0)
         return Fraction(raw)
 
+    def current_preset(self):
+        selected=self.models.get(self.model.get(),{})
+        if not selected.get("available"):
+            raise ValueError("Choose an available model before saving a preset.")
+        custom=self.factor.get()=="FPS"
+        target=self.target.get().strip() if custom else "60"
+        return checked_preset(dict(model=selected.get("id"),mode="fps" if custom else "factor",
+            factor=self.current_factor() or 2,target=target,quality=self.preset.get(),audio=self.audio.get(),
+            protect_cuts=self.protect_cuts.get(),anti_warp=self.anti_warp_toggle.instate(["!disabled","selected"]),
+            cadence=self.cadence_toggle.instate(["!disabled","selected"])))
+
+    def apply_saved_preset(self,data):
+        data=checked_preset(data)
+        if getattr(self,"public_setup",False) and ((data["anti_warp"] and not self.app.public_antiwarp) or (data["cadence"] and not self.app.public_native)):
+            raise ValueError("That preset requires unavailable native motion helpers. No settings were changed.")
+        name,row=next(((n,r) for n,r in self.models.items() if r.get("id")==data["model"]),(None,None))
+        if not row or not row.get("available"):
+            raise ValueError("That preset's model is unavailable. No settings were changed.")
+        if data["mode"]=="fps" and data["model"] not in self.app.vulkan_choices:
+            raise ValueError("That preset's custom rate is unavailable here. No settings were changed.")
+        if data["mode"]=="factor" and data["factor"] not in allowed_factors(self.tool_state,row):
+            raise ValueError("That preset's multiplier is unavailable. No settings were changed.")
+        if self.is_importing() or self.closing or self.comparison:
+            raise ValueError("Finish the current import or preview before applying a preset.")
+        self._applying_preset=True
+        try:
+            self.model.set(name)
+            self.preset.set(data["quality"])
+            self.audio.set(data["audio"])
+            self.protect_cuts.set(data["protect_cuts"])
+            self.anti_warp.set(data["anti_warp"])
+            self.cadence.set(data["cadence"])
+            if data["mode"]=="fps":self.target.set(data["target"])
+            self.factor.set("FPS" if data["mode"]=="fps" else f"{data['factor']}\u00d7")
+        finally:
+            self._applying_preset=False
+            self.control_state()
+
+    def saved_presets(self):
+        old=getattr(self,"presets_window",None)
+        if old and old.winfo_exists():
+            old.lift();return
+        w,_,body,footer=self._settings_dialog("Saved interpolation presets",
+            "Save and reuse model, rate, format and motion options.",400)
+        self.presets_window=w
+        w.grab_set()
+        self.preset_records={}
+        self.preset_list=ttk.Treeview(body,columns=("name","settings"),show="headings",height=4,selectmode="browse")
+        self.preset_list.heading("name",text="Preset")
+        self.preset_list.heading("settings",text="Model • rate • format")
+        self.preset_list.column("name",width=155,stretch=False)
+        self.preset_list.column("settings",width=355,stretch=True)
+        self.preset_list.pack(fill="both",expand=True,pady=(6,3))
+        self.preset_list.bind("<<TreeviewSelect>>",lambda _e:self.select_preset())
+        self.preset_list.bind("<Double-1>",lambda _e:self.use_preset())
+        line=tk.Frame(body,bg=PANEL);line.pack(fill="x",pady=(6,3))
+        self.label(line,"Name",SMALL,MUTED).pack(side="left",padx=(0,7))
+        self.preset_name=tk.StringVar(w)
+        self.preset_entry=tk.Entry(line,textvariable=self.preset_name,bg=CARD,fg=TEXT,insertbackground=TEXT,relief="flat",highlightthickness=1,highlightbackground=BORDER,highlightcolor=ACCENT)
+        self.preset_entry.pack(side="left",fill="x",expand=True)
+        self.preset_save=self.button(line,"Save current",self.save_current_preset,"add","Soft")
+        self.preset_save.pack(side="right",padx=(7,0))
+        self.preset_tip=self.label(body,"GPU, folder, theme and Discord consent are not saved.",SMALL,MUTED,wraplength=575)
+        self.preset_tip.pack(fill="x",pady=3)
+        self.preset_apply=self.action(footer,"Apply preset",self.use_preset,True)
+        self.preset_apply.pack(side="right")
+        self.action(footer,"Close",w.destroy).pack(side="right",padx=8)
+        self.preset_delete=self.button(footer,"Delete",self.delete_preset,"remove","Quiet")
+        self.preset_delete.pack(side="left")
+        try:
+            self.preset_records=load_presets()
+            self.refresh_presets()
+        except (ValueError,OSError) as exc:
+            self.preset_tip.configure(text=clean_error(exc),fg=BAD)
+            for button in (self.preset_apply,self.preset_delete,self.preset_save):
+                button.configure(state="disabled")
+        self.preset_entry.focus_set()
+
+    def refresh_presets(self, selected=None):
+        tree=self.preset_list
+        tree.delete(*tree.get_children())
+        self._preset_names=list(self.preset_records)
+        for i,(name,data) in enumerate(self.preset_records.items()):
+            rate=data["target"]+" FPS" if data["mode"]=="fps" else str(data["factor"])+"×"
+            model=dict(_PICKER_MODELS).get(data["model"],data["model"])
+            tree.insert("","end",iid=str(i),values=(name,f"{model} • {rate} • {data['quality']}"))
+            if name==selected:tree.selection_set(str(i))
+        self.preset_apply.configure(state="normal" if selected else "disabled")
+        self.preset_delete.configure(state="normal" if selected else "disabled")
+
+    def selected_preset_name(self):
+        chosen=self.preset_list.selection()
+        return self._preset_names[int(chosen[0])] if chosen else None
+
+    def select_preset(self):
+        name=self.selected_preset_name()
+        self.preset_apply.configure(state="normal" if name else "disabled")
+        self.preset_delete.configure(state="normal" if name else "disabled")
+        if name:
+            self.preset_name.set(name)
+            data=self.preset_records[name]
+            switches=", ".join(label for flag,label in ((data["anti_warp"],"anti-warp"),
+                       (data["protect_cuts"],"scene cuts"),(data["cadence"],"smooth holds"),(data["audio"],"audio")) if flag)
+            self.preset_tip.configure(text="Enabled: "+(switches or "none")+" • GPU and destination unchanged.",fg=MUTED)
+
+    def save_current_preset(self):
+        try:
+            name=checked_preset_name(self.preset_name.get())
+            value=self.current_preset()
+            previous=next((s for s in self.preset_records if s.casefold()==name.casefold()),None)
+            if previous and not messagebox.askyesno("Replace saved preset?",f"Replace '{previous}' with current settings?",parent=self.presets_window):
+                return
+            records=dict(self.preset_records)
+            if previous:records.pop(previous)
+            records[name]=value
+            write_presets(records);self.preset_records=records
+            self.refresh_presets(name)
+            self.preset_tip.configure(text=f"Saved '{name}'.",fg=GOOD)
+        except (ValueError,OSError) as exc:self.preset_tip.configure(text=clean_error(exc),fg=BAD)
+
+    def use_preset(self):
+        name=self.selected_preset_name()
+        if name:
+            try:
+                self.apply_saved_preset(self.preset_records[name])
+                self.notice.set(f"Applied preset: {name}")
+                self.presets_window.destroy()
+            except (ValueError,OSError) as exc:self.preset_tip.configure(text=clean_error(exc),fg=BAD)
+
+    def delete_preset(self):
+        name=self.selected_preset_name()
+        if name and messagebox.askyesno("Delete saved preset?",f"Delete '{name}'?",parent=self.presets_window):
+            try:
+                records=dict(self.preset_records);records.pop(name)
+                write_presets(records);self.preset_records=records
+                self.refresh_presets()
+                self.preset_tip.configure(text=f"Deleted '{name}'.",fg=MUTED)
+            except (ValueError,OSError) as exc:self.preset_tip.configure(text=clean_error(exc),fg=BAD)
+
     def render_options(self):
         return (self.models[self.model.get()]["id"], self.current_factor() or 2,
                 self.preset.get().lower(), None if self.gpu.get() == "Auto" else int(self.gpu.get()),
                 self.audio.get(), self.custom_fps(), self.protect_cuts.get(),
-                self.anti_warp_toggle.instate(["!disabled", "selected"]))
+                self.anti_warp_toggle.instate(["!disabled", "selected"]),
+                self.cadence_toggle.instate(["!disabled", "selected"]))
 
     def submit(self):
         self.control_state()
@@ -798,45 +1156,265 @@ class Desktop(Studio):
         self.importer.start()
         self.control_state()
 
-    def import_files(self, videos, options):
+    def import_files(self, videos, options, retry=False, recovering=None):
         worker_app = self.app
         failed, queued = [], 0
-        for path, length in videos:
+        recovery_failure=""
+        plans={}
+        if not recovering:
+            try:
+                if self.public_setup:worker_app.validate_public_tools(options[0])
+                extras=[]
+                for idx,(path,length) in enumerate(videos):
+                    info=probe(worker_app.ffprobe,path,cancelled=self.stop_import.is_set)
+                    model,factor,quality,_,audio,target=options[:6]
+                    plan=estimate_storage(info,factor,quality,source_bytes=length,target_fps=target,
+                                           audio=audio,output_suffix=export_suffix(info,quality))
+                    plans[idx]=plan
+                    work=plan.decoded_bytes+(0 if model=="rifevs" or (model=="v426" and (not self.public_setup or self.app.public_native)) else plan.rendered_bytes)
+                    extras.append((length,work,plan.output_bytes,worker_app.output))
+                worker_app.check_storage(extras)
+            except (ValueError,OSError,InterruptedError,RuntimeError) as exc:
+                self.events.put(("retried" if retry else "imported",(0,[p for p,_ in videos])))
+                self.events.put(("notice",clean_error(exc)))
+                return
+        for index, (path, length) in enumerate(videos):
+            record = recovering[index] if recovering else None
             if self.stop_import.is_set():
                 failed.append(path)
                 continue
             job = None
             try:
-                job = worker_app.register(path.name, *options[:5], length)
-                job.target_fps, job.protect_cuts, job.anti_warp = options[5:]
+                use_options=record_options(record) if record else options
+                if self.public_setup and ((use_options[7] and not worker_app.public_antiwarp) or (use_options[8] and not worker_app.public_native)):
+                    raise ValueError("Saved settings require unavailable native motion helpers. Review and add the original clip again.")
+                if record and not source_matches(record):
+                    raise ValueError("A saved source changed or is missing. Add it again to review settings.")
+                destination=Path(record["output"]) if record and record["output"] else worker_app.output
+                if not destination.is_dir():raise ValueError("A saved export folder is missing.")
+                if record and any(destination.glob("*[[]"+record["id"][:10]+"[]].*")):
+                    raise ValueError("An export with this recovered job's identifier already exists. Review it before discarding the saved job.")
+                signature=fingerprint_source(path)
+                if signature["size"]!=length:raise ValueError("The original source changed before import.")
+                plan=plans.get(index)
+                if plan is None:
+                    info=probe(worker_app.ffprobe,path,cancelled=self.stop_import.is_set)
+                    _,factor,quality,_,audio,target=use_options[:6]
+                    plan=estimate_storage(info,factor,quality,source_bytes=length,target_fps=target,
+                             audio=audio,output_suffix=export_suffix(info,quality))
+                job = worker_app.register(path.name, *use_options[:5], length,
+                                          recovered_id=record["id"] if record else None,destination=destination,storage_plan=plan)
+                job.original_source=path.resolve()
+                job.source_signature=(signature["size"],signature["mtime_ns"])
+                job.recovery_fingerprint=signature
+                job.target_fps, job.protect_cuts, job.anti_warp = use_options[5:8]
+                job.cadence = bool(use_options[8]) if len(use_options)>8 else False
                 with worker_app.lock:
                     self.import_job = job
+                    worker_app.persist_recovery(required=True)
                 def advance(percent, item=job):
                     worker_app.change(item, progress=round(percent, 1))
                 stage_local(path, job, length, advance, self.stop_import.is_set)
+                if fingerprint_source(path)!=signature:
+                    raise ValueError("The source changed while importing. Add it again to review settings.")
                 with worker_app.lock:
                     if job.cancel.is_set() or self.stop_import.is_set():
                         raise InterruptedError("Import cancelled.")
                     worker_app.change(job, progress=0, message="Waiting in queue")
                     self.import_job = None
+                    if record:
+                        # Keep unresolved journal record until the new staged job is ready.
+                        previous=worker_app.recovery_records[:]
+                        worker_app.recovery_records=[r for r in previous if r["id"]!=record["id"]]
+                        try:worker_app.persist_recovery(required=True)
+                        except ValueError:
+                            worker_app.recovery_records=previous
+                            raise
                     worker_app.ready.put(job)
+                    worker_app.persist_recovery()
                     queued += 1
             except (OSError, ValueError, InterruptedError) as exc:
+                if record:recovery_failure=clean_error(exc)
                 if job:
                     with suppress(OSError):
                         job.tmp.cleanup()
                     state = "cancelled" if isinstance(exc, InterruptedError) else "failed"
                     worker_app.change(job, status=state, progress=None, message=clean_error(exc))
+                    if record:worker_app.abandon(job)
                     with worker_app.lock:
                         self.import_job = None
                 else:
                     self.events.put(("notice", clean_error(exc)))
                 failed.append(path)
-        self.events.put(("imported", (queued, failed)))
+        self.events.put(("recovered" if recovering else "retried" if retry else "imported", (queued, failed)))
+        if recovering and recovery_failure:self.events.put(("notice",recovery_failure))
+
+    def recovery_blocked(self):
+        app=self.app
+        return bool(app.recovery_records or app.recovery_warning)
+
+    def update_recovery_banner(self):
+        app=self.app
+        count=len(app.recovery_records)
+        warning=app.recovery_warning
+        if not count and not warning:
+            self.recovery_banner.grid_remove()
+            return
+        self.recovery_banner.grid()
+        self.recovery_status.configure(text=warning or f"{count} unfinished render(s) saved from your previous session. Review before starting.")
+        self.recovery_review.configure(state="normal" if app.recovery and not self.is_importing() else "disabled")
+
+    def review_recovery(self):
+        app=self.app
+        if not app.recovery or self.is_importing():return
+        records=list(app.recovery_records)
+        if not records and not app.recovery_warning:return
+        window,_,body,footer=self._settings_dialog("Recover unfinished renders",
+           "Nothing restores automatically. Interrupted renders restart from the beginning.",400)
+        window.grab_set()
+        tree=ttk.Treeview(body,columns=("source","settings"),show="headings",height=5)
+        tree.heading("source",text="Source video");tree.heading("settings",text="Saved model / rate")
+        tree.column("source",width=280);tree.column("settings",width=240)
+        tree.pack(fill="both",expand=True,pady=5)
+        for r in records:
+            rate=r["target_fps"]+" FPS" if r["target_fps"] else str(r["factor"])+"x"
+            tree.insert("","end",values=(Path(r["source"]).name,f'{r["model"]} / {rate} / {r["quality"]}'))
+        self.label(body,app.recovery_warning or "Sources and settings will be rechecked; original files stay untouched. Restored jobs remain paused until Resume queue.",
+                   SMALL,MUTED,wraplength=550,justify="left").pack(fill="x",pady=6)
+        def discard():
+            if not messagebox.askyesno("Discard saved records?","Remove the unfinished queue record only? Video files and exports will not be deleted.",parent=window):return
+            try:app.discard_recovery()
+            except (ValueError,OSError):self.notice.set("Could not discard the saved recovery record.");return
+            window.destroy();self.update_recovery_banner();self.control_state()
+        def restore():
+            if not records:return
+            window.destroy()
+            app.ready.pause(); self.stop_import.clear()
+            self.importer=threading.Thread(target=self.import_files,
+               args=([(Path(r["source"]),r["size"]) for r in records],None,False,records),
+               daemon=True,name="RiftDesk recovery")
+            self.importer.start()
+            self.notice.set("Reviewing saved sources and restoring paused jobs...")
+            self.control_state()
+        self.action(footer,"Restore paused",restore,True).pack(side="right") if records else None
+        self.action(footer,"Close",window.destroy).pack(side="right",padx=7)
+        self.action(footer,"Discard saved records",discard).pack(side="left")
+
+    def observe_diagnostics(self, jobs):
+        # Store transition codes only, never source names, output names, or raw errors.
+        seen={}
+        for job in jobs:
+            state=job.get("status")
+            key=job.get("id")
+            seen[key]=state
+            if self._diag_seen.get(key)==state:
+                continue
+            code = (classify_error(job.get("message", "")) if state=="failed" else
+                    "completed" if state=="done" else "cancelled" if state=="cancelled" else "started")
+            self.diagnostics.record(state,code)
+        self._diag_seen=seen
+
+    def request_diagnostics(self, force=False):
+        if self.closing or self._diag_pending or (self._diag_data is not None and not force):
+            return
+        self._diag_pending=True
+        self.diag_status.configure(text="Checking local system...",fg=MUTED)
+        self.diag_export.configure(state="disabled")
+        tools={"ffmpeg":bool(self.app.ffmpeg),"ffprobe":bool(self.app.ffprobe),
+               "vulkan":bool(self.app.vulkan426),"vapoursynth":bool(self.app.vs_ready)}
+        def collect():
+            try:data=self.diagnostics.snapshot(tools)
+            except Exception:data=None
+            self.events.put(("diagnostics",data))
+        threading.Thread(target=collect,daemon=True,name="RiftDesk local diagnostics").start()
+
+    def show_diagnostics(self, data):
+        self._diag_pending=False
+        self._diag_data=data
+        if not data:
+            self.diag_status.configure(text="Local check failed. Refresh to try again.",fg=BAD)
+            return
+        names={"ffmpeg":"FFmpeg","ffprobe":"FFprobe","vulkan":"RIFE Vulkan","vapoursynth":"VapourSynth"}
+        self.diag_tools.configure(text="\n".join(names.get(k,k)+": "+("Installed" if v else "Not found")
+                                                   for k,v in data["tools"].items()))
+        devices=data.get("gpus",[])
+        self.diag_gpu.configure(text="\n".join(f'{d["name"]} | driver {d["driver"] or "unknown"}' for d in devices)
+                                or "Not detected ("+data.get("gpu_status","unavailable")+")")
+        if data.get("gpu_status")=="installed":self.diag_gpu.configure(text="Installed display drivers (active adapters unverified):\n"+self.diag_gpu.cget("text"))
+        recent=data.get("events",[])[-4:]
+        self.diag_recent.configure(text="\n".join(f'{e["stage"].capitalize()} / {e["code"].replace("_"," ")}'
+                                                     for e in recent[::-1]) or "No events captured")
+        failed=next((e for e in reversed(data.get("events",[])) if e["stage"]=="failed"),None)
+        self.diag_error.configure(text=("Latest failure: "+failed["code"].replace("_"," ")+
+                                         ". Open the queue's View error for the local message." if failed else "No failed jobs recorded"),
+                                  fg=BAD if failed else MUTED)
+        self.diag_status.configure(text="Report captured locally. Refresh for newer events.",fg=GOOD)
+        self.diag_export.configure(state="normal")
+
+    def export_diagnostics(self):
+        if not self._diag_data:return
+        path=filedialog.asksaveasfilename(parent=self.root,title="Save privacy-safe diagnostics report",
+                                           initialfile="RiftDesk-diagnostics.json",defaultextension=".json",
+                                           filetypes=[("JSON report","*.json")])
+        if not path:return
+        try:self.diagnostics.export(Path(path), self._diag_data)
+        except (OSError,ValueError):
+            self.diag_status.configure(text="Could not save. Choose a new filename in a writable folder.",fg=BAD)
+        else:self.diag_status.configure(text="Diagnostics saved locally.",fg=GOOD)
 
     def current_jobs(self):
         with self.app.lock:
-            return [j.public() for j in reversed(self.app.jobs.values())]
+            pending=list(self.app.ready.snapshot())
+            waiting={j.id for j in pending}
+            live=[j for j in self.app.jobs.values() if j.status not in TERMINAL|{"queued"}]
+            imports=[j for j in self.app.jobs.values() if j.status=="queued" and j.id not in waiting]
+            finished=[j for j in reversed(self.app.jobs.values()) if j.status in TERMINAL]
+            return [j.public() for j in live+pending+imports+finished]
+
+    def toggle_queue_pause(self):
+        if self.app.ready.paused:
+            self.app.ready.resume()
+            self.notice.set("Queue resumed.")
+        else:
+            self.app.ready.pause()
+            self.notice.set("Waiting jobs paused. Any current render will finish.")
+        self.app.persist_recovery()
+        self.refresh()
+
+    def move_pending(self,delta):
+        job=self.selected_job()
+        if job and self.app.ready.move(job,delta):
+            self.app.persist_recovery()
+            self.notice.set("Waiting job moved.")
+        self.refresh()
+
+    def retry_selected(self):
+        job=self.selected_job()
+        if not job or job.status not in {"failed","cancelled"} or self.is_importing() or self.closing:
+            return
+        if not job.original_source or not job.source_signature:
+            self.notice.set("The original local video is unavailable. Add it again to retry.")
+            return
+        with self.app.lock:
+            if sum(j.status not in TERMINAL for j in self.app.jobs.values())>=MAX_ACTIVE:
+                self.notice.set("The queue is full. Wait for a render before retrying.")
+                return
+        path=job.original_source
+        try:
+            length=video_size(path);stat=path.stat()
+            if (stat.st_size,stat.st_mtime_ns)!=job.source_signature:
+                self.notice.set("The original video changed. Add it again to review its new settings.")
+                return
+        except (ValueError,OSError) as exc:
+            self.notice.set(clean_error(exc));return
+        opts=(job.model_key,job.factor,job.quality,job.gpu,job.audio,job.target_fps,
+              job.protect_cuts,job.anti_warp,job.cadence)
+        self.stop_import.clear()
+        self.importer=threading.Thread(target=self.import_files,args=([(path,length)],opts,True),
+                                      daemon=True,name="RiftDesk retry")
+        self.importer.start()
+        self.notice.set("Retrying the original clip with its saved render settings. A new output name will be used.")
+        self.control_state()
 
     def follow_active(self):
         self.follow = True
@@ -888,12 +1466,12 @@ class Desktop(Studio):
     def cancel_active(self):
         with self.app.lock:
             job = self.active_target()
-            if job is None and not self.is_importing():
-                job = next((j for j in self.app.jobs.values() if j.status == "queued"), None)
+            if job is None and not self.is_importing() and not self.app.ready.paused:
+                pending=self.app.ready.snapshot()
+                job=pending[0] if pending else None
             if job:
                 if not job.cancel.is_set():
-                    job.cancel.set()
-                    job.message = "Cancelling…"
+                    self.app.cancel_job(job)
                     self.notice.set("Cancellation requested. Waiting for tools to stop.")
             elif self.is_importing():
                 self.cancel_import()
@@ -910,8 +1488,7 @@ class Desktop(Studio):
         with self.app.lock:
             for j in self.app.jobs.values():
                 if j.status not in TERMINAL:
-                    j.cancel.set()
-                    j.message = "Cancelling…"
+                    self.app.cancel_job(j)
         self.notice.set("Stopping the current work and queue…")
         self.refresh()
 
@@ -920,8 +1497,7 @@ class Desktop(Studio):
         if j:
             with self.app.lock:
                 if j.status not in TERMINAL:
-                    j.cancel.set()
-                    j.message = "Cancelling…"
+                    self.app.cancel_job(j)
                     self.notice.set("Cancellation requested.")
         self.refresh()
 
@@ -965,7 +1541,7 @@ class Desktop(Studio):
         for p, value in enumerate(self.trace):
             xy += [8 + p * (w - 16) / (len(self.trace) - 1),
                    h - 11 - value / peak * (h - 20)]
-        self.canvas.create_polygon([8, h - 11] + xy + [w - 8, h - 11], fill="#2c3a23", outline="")
+        self.canvas.create_polygon([8, h - 11] + xy + [w - 8, h - 11], fill=_blend(PANEL, ACCENT, .19), outline="")
         self.canvas.create_line(xy, width=2, fill=LIVE, joinstyle="round")
 
     def update_monitor(self, meta):
@@ -1066,8 +1642,146 @@ class Desktop(Studio):
             self.live_frame = self.live_key = None
             self.schedule_redraw()
 
+    def _notify_completed(self, jobs):
+        if self.closing:
+            return
+        current = {j["id"] for j in jobs}
+        self._notified_jobs.intersection_update(current)
+        done = [j for j in jobs if j["status"] == "done" and j.get("output") and j["id"] not in self._notified_jobs]
+        if not done:
+            return
+        self._notified_jobs.update(j["id"] for j in done)
+        if len(done) == 1:
+            body = "One video is ready in your output folder."
+        else:
+            body = f'{len(done)} videos are ready in your output folder.'
+        self.notifications.notify("Interpolation complete", body, key="job:"+":".join(sorted(j["id"] for j in done)))
+
+    def _notify_update_available(self, release):
+        if self.closing or release is None or release.version in self._notified_release:
+            return
+        self._notified_release.add(release.version)
+        self.notifications.notify("New RiftDesk update", f'RiftDesk {release.version} is available. Open Settings → Manage tools & updates to review.', key="update:"+release.version)
+
+    def _schedule_update_check(self, delay=6*60*60*1000):
+        if not self.closing:
+            self._auto_update_after = self.root.after(delay, self._automatic_update_check)
+
+    def _automatic_update_check(self):
+        self._auto_update_after = None
+        if self.closing:
+            return
+        if self.setup_worker or self._auto_update_running:
+            self._schedule_update_check(60000)
+            return
+        self._auto_update_running = True
+        def worker():
+            try:
+                helper = import_module(self.update_helper)
+                release = helper.check_for_update(ROOT,asset_name="RiftDesk-Setup.exe") if getattr(self,"public_setup",False) else helper.check_for_update(ROOT)
+            except Exception:
+                release = None  # Offline or unavailable release metadata is not a notification.
+            self.events.put(("auto_update", release))
+        threading.Thread(target=worker, daemon=True, name="RiftDesk release check").start()
+
+    def _set_presence_runtime(self, enabled):
+        backend=self.presence
+        enabled=bool(enabled and backend is not None and backend.available)
+        self._presence_last=None
+        self.presence_opted_in=False
+        if backend is not None:
+            try:
+                backend.configure(enabled)
+                self.presence_opted_in=enabled
+            except Exception:
+                # Optional feature only; never interrupt a render or falsely
+                # claim a connection if the helper is unavailable.
+                self.presence_save_warning="Discord activity unavailable."
+                with suppress(Exception):
+                    backend.configure(False)
+        self.presence_toggle_value.set(self.presence_opted_in)
+        self._refresh_presence_status()
+
+    def change_presence_preference(self):
+        requested=bool(self.presence_toggle_value.get())
+        backend=self.presence
+        if requested and (backend is None or not backend.available):
+            self._set_presence_runtime(False)
+            return
+        self.presence_save_warning=""
+        if not requested:
+            # Clear immediately, even if the filesystem is temporarily read-only.
+            self._set_presence_runtime(False)
+        try:
+            save_presence_preference(requested)
+        except OSError:
+            self.presence_save_warning=("Unable to save consent; sharing remains off." if requested else
+                                       "Sharing is off; unable to save this preference.")
+            self._set_presence_runtime(False)
+            return
+        self.presence_preference=requested
+        if requested:
+            self._set_presence_runtime(True)
+            if self.presence_opted_in:
+                self._update_presence(self.current_jobs())
+            else:
+                with suppress(OSError):
+                    save_presence_preference(False)
+                self.presence_preference=False
+
+    def _refresh_presence_status(self):
+        backend=self.presence
+        if self.presence_save_warning:
+            status,color=self.presence_save_warning,WARN
+        elif backend is None or not backend.available:
+            status,color="Unavailable — app identity not configured.",MUTED
+        elif not self.presence_opted_in:
+            status,color="Off",MUTED
+        else:
+            status,color=str(backend.status),GOOD if backend.connected else MUTED
+        self.presence_status.configure(text=status,fg=color)
+
+    def _update_presence(self,jobs):
+        if not self.presence_opted_in or self.closing or self.presence is None:
+            return
+        # Only fixed stage/model IDs and finite numerical values cross the
+        # optional boundary. Never send job names, paths, IDs or metadata.
+        stages={"queued","probing","decoding","interpolating","encoding"}
+        job=next((j for j in jobs if j.get("status") in stages-{"queued"}),None)
+        if job is None:
+            job=next((j for j in reversed(jobs) if j.get("status")=="queued"),None)
+        if job is None:
+            payload=("idle",None,None,None)
+        else:
+            stage=job["status"]
+            with self.app.lock:
+                record=self.app.jobs.get(job.get("id"))
+                key=getattr(record,"model_key",None)
+            known={key for key,_ in _PICKER_MODELS}|{"v426cuda","v426trt","dain"}
+            model=key if isinstance(key,str) and key in known else None
+            def number(value,low,high):
+                return value if type(value) in (float,int) and math.isfinite(value) and low<=value<=high else None
+            target=number(job.get("targetFps"),1,480)
+            progress=number(job.get("progress"),0,100) if stage in ("interpolating","encoding") else None
+            payload=(stage,model,target,progress)
+        try:
+            if payload!=self._presence_last:
+                self.presence.update(*payload)
+                self._presence_last=payload
+            self._refresh_presence_status()
+        except Exception:
+            self.presence_save_warning="Discord activity unavailable."
+            self._set_presence_runtime(False)
+
     def refresh(self):
         jobs = self.current_jobs()
+        self.observe_diagnostics(jobs)
+        self.update_recovery_banner()
+        self._update_presence(jobs)
+        self._notify_completed(jobs)
+        pending=list(self.app.ready.snapshot())
+        pending_ids=[j.id for j in pending]
+        paused=self.app.ready.paused
         status_filter = {"All jobs": None, "In progress": "active", "Completed": "done",
                          "Failed": "failed", "Cancelled": "cancelled"}[self.filter.get()]
         visible = [x for x in jobs if status_filter is None or
@@ -1077,7 +1791,9 @@ class Desktop(Studio):
             state = ("Cancelling…" if j["message"] == "Cancelling…" else "Importing"
                      if j["status"] == "queued" and j["message"] == "Receiving local video"
                      else STATUS.get(j["status"], j["status"]))
-            if state != "Cancelling…" and j["status"] not in TERMINAL and j["progress"] is not None:
+            if j["id"] in pending_ids and paused:
+                state="Paused"
+            if state not in ("Cancelling…","Paused") and j["status"] not in TERMINAL and j["progress"] is not None:
                 state += f'  {round(j["progress"])}%'
             rows.append((j["id"], j["status"], (j["output"] or j["name"], state,
                                                    fps(j["sourceFps"]), fps(j["targetFps"]))))
@@ -1097,7 +1813,7 @@ class Desktop(Studio):
         picked = next((j for j in visible if j["id"] in selection), None)
         live = next((j for j in jobs if j["status"] not in TERMINAL | {"queued"}), None)
         self.update_live(live)
-        queued = next((j for j in reversed(jobs) if j["status"] == "queued"), None)
+        queued = next((j for j in jobs if j["status"] == "queued"), None)
         target = live or queued or (picked if not self.follow else None) or (jobs[0] if jobs else None)
         self.update_monitor(target)
         working = live or queued
@@ -1117,15 +1833,32 @@ class Desktop(Studio):
                 text="Stopping import…" if self.stop_import.is_set() else "Cancel file import")
         else:
             self.cancel_import_button.pack_forget()
-        self.cancel_button.configure(state="normal" if picked and picked is not working and picked["status"] == "queued"
+        self.cancel_button.configure(state="normal" if picked and picked is not live and picked["status"] == "queued"
                                      and picked["message"] != "Cancelling…" else "disabled")
         failed = bool(picked and picked["status"] == "failed")
         latest = not picked and any(j["status"] == "done" for j in visible)
         can_open = latest or (picked and picked["status"] in {"done", "failed"})
         self.result_button.configure(state="normal" if can_open else "disabled",
                                      text="View error" if failed else "Play latest" if latest else "Open video")
+        self.pause_queue_button.configure(text="Resume queue" if paused else
+                                          "Pause after current" if live else "Pause queue",
+                                          state="normal" if paused or busy else "disabled")
+        position=pending_ids.index(picked["id"]) if picked and picked["id"] in pending_ids else -1
+        self.up_button.configure(state="normal" if position>0 else "disabled")
+        self.down_button.configure(state="normal" if 0<=position<len(pending_ids)-1 else "disabled")
+        retry=False
+        if picked and picked["status"] in {"failed","cancelled"} and not self.is_importing():
+            with self.app.lock:
+                record=self.app.jobs.get(picked["id"])
+                retry=bool(record and record.original_source and record.source_signature)
+        self.retry_button.configure(state="normal" if retry else "disabled")
+        self.queue_add_more.configure(state="disabled" if self.is_importing() else "normal")
+        if paused and not live and pending:
+            self.phase.configure(text="Queue paused",fg=MUTED)
+            self.message.configure(text=f"{len(pending)} waiting job(s). Select Resume queue to continue.")
+            self.cancel_active_button.configure(state="disabled")
         self.queue_view(jobs, visible, busy, can_open, not self.cancel_button.instate(["disabled"]),
-                        can_stop_queue=can_stop_queue)
+                        can_stop_queue=can_stop_queue, queue_paused=bool(paused and not live and pending))
         if self.notice.get().startswith("Queue · "):
             remaining = sum(j["status"] not in TERMINAL for j in jobs)
             self.notice.set(f"Queue · {remaining} remaining" if remaining else "")
@@ -1169,6 +1902,15 @@ class Desktop(Studio):
                         with suppress(tk.TclError):
                             self.poster = tk.PhotoImage(data=image, format="PPM", master=self.root)
                     self.schedule_redraw()
+            elif kind == "diagnostics":
+                if not self.closing:self.show_diagnostics(data)
+            elif kind == "recovered":
+                queued,failed=data
+                self.notice.set(f"Restored {queued} paused render(s). {len(failed)} could not be restored; review saved queue." if failed else f"Restored {queued} paused render(s). Resume when ready.")
+                self.update_recovery_banner()
+            elif kind == "retried":
+                queued,remaining=data
+                self.notice.set("Retry added to queue." if queued else "Retry could not be queued. Review the failed job.")
             elif kind == "imported":
                 queued, remaining = data
                 # Keep a single source in view for comparing another rate or preset.
@@ -1182,10 +1924,16 @@ class Desktop(Studio):
                     self.notice.set("File import stopped.")
                 elif queued:
                     self.notice.set(f"Queue · {queued} remaining")
+            elif kind == "auto_update":
+                self._auto_update_running = False
+                if not self.closing:
+                    self._notify_update_available(data)
+                    self._schedule_update_check()
             elif kind == "shutdown":
                 if self.comparison:
                     self.events.put(("shutdown", None))
                     break
+                self.notifications.dispose()
                 self.root.destroy()
                 return
             elif kind == "download":
@@ -1206,11 +1954,15 @@ class Desktop(Studio):
                     self.setup_contents()
                 elif phase == "offer":
                     if result is not None:
+                        self._notify_update_available(result)
                         self.notice.set(f"RiftDesk {result.version} is available.")
                     self.setup_contents()
                     if result is None:
                         self.notice.set("No newer RiftDesk release found.")
                         self.setup_contents()
+                    elif getattr(result,"manual_only",True):
+                        if self.setup_window.winfo_exists() and messagebox.askyesno("Manual update available",f"RiftDesk {result.version} is available. Updates are manual; open the official releases page to review the publisher's installer and checksum?",parent=self.setup_window):
+                            self.official_release_page()
                     elif self.setup_window.winfo_exists() and messagebox.askyesno(
                             "Download RiftDesk update?",
                             f"RiftDesk {result.version} is available (you have {result.current}).\n\n"
@@ -1260,6 +2012,13 @@ class Desktop(Studio):
                     self.app.preview_feed = self.live_feed
                     with previous.lock, self.app.lock:
                         self.app.jobs.update(previous.jobs)
+                        # No active render during rescan; transfer ownership of
+                        # the journal lock without closing or recreating it.
+                        self.app.recovery=previous.recovery
+                        self.app.recovery_records=previous.recovery_records
+                        self.app.recovery_warning=previous.recovery_warning
+                        self.app._last_recovery=previous._last_recovery
+                        previous.recovery=None
                     self.scan()
                     self.notice.set("RIFE 4.26 Vulkan files ready. Run a short render to check your GPU." if was_install
                                     else "Checked the local tools.")
@@ -1277,7 +2036,7 @@ class Desktop(Studio):
         if window and window.winfo_exists():
             window.lift()
             return
-        edition = "Windows app" if self.standalone else "Source build"
+        edition = "External tools edition" if self.public_setup else "Windows app" if self.standalone else "Source build"
         version = "RiftDesk"
         with suppress(OSError, ValueError, ImportError):
             from updates import app_version
@@ -1285,7 +2044,8 @@ class Desktop(Studio):
         window, top, body, footer = self._settings_dialog(
             "Tools and setup", f"{version}   ·   {edition}", 564)
         self.setup_window = window
-        self.update_button = self.action(top, "Check for updates", lambda: self.launch_update("check"), True)
+        self.update_button = self.action(top, "Official releases" if self.public_setup else "Check for updates",
+            self.official_release_page if self.public_setup else lambda: self.launch_update("check"), True)
         self.update_button.pack(side="right")
 
         tools = tk.Frame(body, bg=PANEL)
@@ -1293,12 +2053,27 @@ class Desktop(Studio):
         self.label(tools, "Local tools", ("Segoe UI Semibold", -16)).pack(side="left")
         self.recheck = self.action(tools, "Check again", self.rescan)
         self.recheck.pack(side="right")
-        self.action(tools, "App folder", lambda: open_path(ROOT)).pack(side="right", padx=8)
+        if self.public_setup:
+            self.action(tools,"Setup guide",lambda:open_path(ROOT/"START-HERE.md")).pack(side="right",padx=8)
+        else:self.action(tools, "App folder", lambda: open_path(ROOT)).pack(side="right", padx=8)
 
         actions = tk.Frame(body, bg=PANEL)
         actions.pack(fill="x", side="bottom", pady=(12, 9))
         self.install_button = self.action(actions, "Get RIFE 4.26", self.get_vulkan)
-        if self.standalone:
+        if self.public_setup:
+            self.install_button.configure(text="Get RIFE models")
+            self.install_button.pack(side="right")
+            self.ffmpeg_button=self.action(actions,"Get media tools",lambda:self.download_provider("ffmpeg"))
+            self.ffmpeg_button.pack(side="right",padx=6)
+            self.ffmpeg_choose=self.action(actions,"Use installed tools",self.choose_media_tools)
+            self.ffmpeg_choose.pack(side="left")
+            secondary=tk.Frame(body,bg=PANEL);secondary.pack(side="bottom",fill="x",pady=(4,0))
+            helper=("Optimized worker and anti-warp helpers verified" if self.app.public_native and self.app.public_antiwarp else
+                    "Classic NCNN path; native motion helpers unavailable")
+            self.label(secondary,helper,SMALL,MUTED,wraplength=370,justify="left").pack(side="left",fill="x",expand=True)
+            self.vs_choose=self.action(secondary,"Optional VapourSynth",self.choose_vapoursynth)
+            self.vs_choose.pack(side="right")
+        elif self.standalone:
             self.cuda_button = self.action(actions, "Import CUDA ZIP…", self.import_cuda)
             self.cuda_button.pack(side="left", padx=8)
             self.action(actions, "GitHub releases", lambda: os.startfile(
@@ -1318,6 +2093,64 @@ class Desktop(Studio):
         self.setup_note.pack(side="left", fill="x", expand=True)
         self.setup_note.bind("<Configure>", lambda e: e.widget.configure(wraplength=max(180, e.width - 6)))
         self.setup_contents()
+
+    def official_release_page(self):
+        # Explicit user action only, no download or executable validation here.
+        import webbrowser
+        webbrowser.open("https://github.com/bruhdreamyxr-alt/riftdesk/releases")
+
+    def provider_operation(self, operation, description):
+        if self.setup_worker or self.comparison or self.closing:return
+        with self.app.lock:
+            if self.is_importing() or any(j.status not in TERMINAL for j in self.app.jobs.values()):
+                self.notice.set("Finish active renders before changing local tools.");self.setup_contents();return
+        self.stop_setup.clear();self.installing=True
+        def worker():
+            try:
+                def progress(received,total):
+                    self.events.put(("download",description+ (f" {received/total:.0%}" if total else "")))
+                operation(progress,self.stop_setup.is_set)
+                self.events.put(("scan",(True,App(self.args),False)))
+            except InterruptedError:self.events.put(("scan",(False,"Tool setup cancelled. Existing files are unchanged.",False)))
+            except Exception as exc:self.events.put(("scan",(False,clean_error(exc),False)))
+        self.setup_worker=threading.Thread(target=worker,daemon=True,name="RiftDesk verified provider setup")
+        self.notice.set(description);self.setup_contents();self.control_state();self.setup_worker.start()
+
+    def download_provider(self, tool):
+        from rife_dependency import install_ffmpeg,install_rife_suite
+        if tool=="ffmpeg":
+            title="Download media tools from their publisher?"
+            body="Download Gyan FFmpeg 8.1.1 from its official GitHub release (about 241 MB download, 738 MiB peak setup space plus 1 GiB reserve). RiftDesk verifies pinned archive and file hashes and stores only the needed files locally. No system install or PATH changes."
+            operation=install_ffmpeg
+        else:
+            title="Download RIFE models from their publisher?"
+            body="Download verified executable, runtime DLL and five matching RIFE models from the pinned TNTwise release (about 81 MiB download, 93 MiB setup space plus 1 GiB reserve). Files are checked before use. No system install or PATH changes."
+            operation=install_rife_suite
+        if messagebox.askyesno(title,body+"\n\nDownload now? Nothing is run during setup.",parent=self.setup_window,icon="question"):
+            self.provider_operation(lambda progress,stop:operation(progress=progress,cancelled=stop), "Downloading and verifying publisher files...")
+
+    def choose_media_tools(self):
+        from rife_dependency import trust_ffmpeg_folder
+        folder=filedialog.askdirectory(parent=self.setup_window,title="Select your installed FFmpeg / ffprobe folder",mustexist=True)
+        if not folder:return
+        if not messagebox.askyesno("Trust selected external tools?", "Use only a trusted FFmpeg installation. RiftDesk will fingerprint the selected x64 executable pair; other builds may be unverified by RiftDesk; executables may load surrounding DLLs and their code will execute when rendering. A changed file requires approval again. Continue with the selected folder?",parent=self.setup_window,icon="warning"):return
+        self.provider_operation(lambda p,s:trust_ffmpeg_folder(Path(folder),allow_unverified=True),"Checking and fingerprinting selected tools...")
+
+    def choose_vapoursynth(self):
+        from rife_dependency import trust_vapoursynth,PROVIDER_GUIDES
+        if not messagebox.askyesno("Optional VapourSynth setup", "VapourSynth is not bundled. Install the official x64 runtime and matching RIFE 4.26 NCNN plugin, IMWRI and model as described in Setup guide. Place imwri.dll beside the RIFE DLL. Configure trusted files already installed? Choose No to open the official runtime instructions.",parent=self.setup_window):
+            import webbrowser
+            if messagebox.askyesno("Open official instructions?","Open the VapourSynth installation instructions in your browser?",parent=self.setup_window):webbrowser.open(PROVIDER_GUIDES["vapoursynth"])
+            return
+        pipe=filedialog.askopenfilename(parent=self.setup_window,title="Select installed vspipe.exe",filetypes=[("VSPipe executable","vspipe.exe")]);
+        if not pipe:return
+        plug=filedialog.askopenfilename(parent=self.setup_window,title="Select matching RIFE plugin DLL",filetypes=[("RIFE plugin","librife_windows_x86-64.dll")]);
+        if not plug:return
+        weights=filedialog.askdirectory(parent=self.setup_window,title="Select rife-v4.26_ensembleFalse model",mustexist=True)
+        if not weights:return
+        if not (Path(plug).parent/"imwri.dll").is_file():self.notice.set("Place the trusted IMWRI DLL beside the RIFE plugin first.");self.setup_contents();return
+        if not messagebox.askyesno("Trust selected external runtime?","VSPipe and plugins execute native code, and its installed runtime may load other plugins. Only proceed if you trust the complete installation. RiftDesk fingerprints the selected files; they are not audited or sandboxed by RiftDesk. Continue?",parent=self.setup_window,icon="warning"):return
+        self.provider_operation(lambda p,s:trust_vapoursynth(Path(pipe),Path(plug),Path(weights),allow_unverified=True),"Checking selected VapourSynth files...")
 
     def import_cuda(self):
         if self.setup_worker or self.comparison or self.closing:
@@ -1356,10 +2189,10 @@ class Desktop(Studio):
             return
         tools = [("FFmpeg + ffprobe", "Media tools", self.tool_state["ffmpeg"], False)]
         variants = [m for m in self.tool_state["models"] if m["id"].startswith("rife-v4")]
-        tools.extend((m["label"], m["backend"], m["available"], m["id"] in ("v426cuda", "v426trt"))
+        tools.extend((m["label"], m["backend"], m["available"], m["id"] in ("v426cuda", "v426trt") or (self.public_setup and m["id"]=="rifevs"))
                      for m in self.tool_state["models"] if not m["id"].startswith("rife-v4"))
         if variants:
-            tools.insert(3, (f"{len(variants)} more RIFE models", "NCNN / Vulkan", True, False))
+            tools.insert(3, (f"{len(variants)} more RIFE models", "NCNN / Vulkan", all(m["available"] for m in variants), False))
         tools.sort(key=lambda item: item[3])
         # Progress events change the footer only. Rebuild the inventory after a rescan.
         if self._setup_rows != tools:
@@ -1382,6 +2215,10 @@ class Desktop(Studio):
                     row=0, column=2, sticky="e")
             tk.Frame(self.setup_list, height=1, bg=BORDER).pack(fill="x")
         self.recheck.configure(state="disabled" if self.setup_worker else "normal")
+        if self.public_setup:
+            self.ffmpeg_button.configure(state="disabled" if self.setup_worker or self.tool_state["ffmpeg"] else "normal")
+            self.ffmpeg_choose.configure(state="disabled" if self.setup_worker else "normal")
+            self.vs_choose.configure(state="disabled" if self.setup_worker else "normal")
         self.install_button.configure(state="disabled" if self.setup_worker or not find_spec("rife_dependency")
                                       or any(m["id"] == "v426" and m["available"] for m in self.tool_state["models"])
                                       else "normal")
@@ -1390,11 +2227,10 @@ class Desktop(Studio):
         else:
             self.stop_install.pack_forget()
         self.update_button.configure(state="disabled" if self.setup_worker or not find_spec(self.update_helper) else "normal")
-        if self.standalone:
-            self.cuda_button.configure(state="disabled" if self.setup_worker else "normal")
-        hint = ("Vulkan supports AMD, Intel and NVIDIA GPUs. CUDA and TensorRT require NVIDIA."
+        hint = ("Required: media tools and RIFE models. Optional: VapourSynth. Explicit downloads use pinned providers." if self.public_setup else "Vulkan supports AMD, Intel and NVIDIA GPUs."
                 if self.standalone else "After adding tools, select Check again. See START-HERE.md for setup instructions.")
-        self._setup_message = self.notice.get()
+        provider_problem=next((self.app.provider_state.get(k) for k in ("provider_error","rife_error","ffmpeg_error") if self.app.provider_state.get(k)),"") if self.public_setup else ""
+        self._setup_message = self.notice.get() or provider_problem
         if len(self._setup_message) > 92:
             self.setup_details.pack(side="right", padx=8, before=self.setup_note)
             self.setup_note.configure(text=self._setup_message[:58].rstrip() + "…")
@@ -1422,6 +2258,7 @@ class Desktop(Studio):
         self.setup_contents()
 
     def get_vulkan(self):
+        if self.public_setup:self.download_provider("rife");return
         if self.setup_worker or self.comparison or self.closing:
             return
         with self.app.lock:
@@ -1461,6 +2298,7 @@ class Desktop(Studio):
         self.setup_contents()
 
     def launch_update(self, phase, payload=None):
+        if self.public_setup:self.notice.set("Updates are manual. Open Official releases to review the next installer.");self.setup_contents();return
         if self.setup_worker or self.comparison or self.closing:
             return
         if not find_spec(self.update_helper):
@@ -1525,10 +2363,20 @@ class Desktop(Studio):
         with app.lock:
             busy = (any(j.status not in TERMINAL for j in app.jobs.values()) or self.is_importing()
                     or self.installing or (self.comparison and self.comparison.worker))
-        if busy and not messagebox.askyesno("Exit RiftDesk?", "Cancel active work and close?",
+        if busy and not messagebox.askyesno("Exit RiftDesk?",
+                                            "Save unfinished queue and close? Active renders restart from the beginning next time." if app.recovery and not app.recovery_warning else "Cancel active work and close? Queue recovery is unavailable.",
                                             parent=self.root, icon="warning"):
             return
+        app.freeze_recovery()
         self.closing = True
+        if self.presence is not None:
+            with suppress(Exception):
+                self.presence.configure(False)
+        self.presence_opted_in=False
+        if self._auto_update_after is not None:
+            with suppress(tk.TclError):
+                self.root.after_cancel(self._auto_update_after)
+            self._auto_update_after = None
         if self.comparison:
             self.comparison.close()
         self.stop_import.set()
@@ -1538,6 +2386,9 @@ class Desktop(Studio):
         self.control_state()
         self.notice.set("Closing RiftDesk…")
         def finish():
+            if self.presence is not None:
+                with suppress(Exception):
+                    self.presence.close()
             with app.lock:
                 for job in app.jobs.values():
                     if job.status not in TERMINAL:
@@ -1552,9 +2403,57 @@ class Desktop(Studio):
         threading.Thread(target=finish, daemon=True, name="RiftDesk shutdown").start()
 
 
+def comparison_lengths(clip, target):
+    """Small exact-rate samples at the full source resolution.
+    Cap the uncompressed output estimate at 256 MiB and 120 output slots;
+    this limits temporary playback and export overhead without changing quality.
+    """
+    choices=[]
+    if clip.source<=0 or target<=clip.source or clip.frames<2:
+        return choices
+    bytes_per_frame=max(clip.frame_bytes,clip.width*clip.height*3)
+    if not bytes_per_frame or clip.duration<=0:
+        return choices
+    # A short clip may be below 0.25 seconds. Permit its complete duration
+    # if two normalized source frames are available.
+    candidates=sorted({round(max(.1,min(clip.duration,n)),3) for n in (.25,.5,1.,2.,3.)})
+    for seconds in candidates:
+        frames=max(2,round(seconds*float(clip.source)))
+        count=output_frames(frames,clip.source,target)
+        if count<=120 and bytes_per_frame*count<=256*1024*1024:
+            choices.append(seconds)
+    return choices
+
+
+def save_sample_file(source,destination,cancelled=lambda:False):
+    """Exclusive copy: never overwrite an original, prior export, or partial file."""
+    if destination.resolve()==source.resolve():
+        raise ValueError("Choose a different filename for the saved test render.")
+    check_space([(destination.parent,source.stat().st_size)])
+    created=False
+    next_check=0.0
+    try:
+        with source.open("rb") as inp,destination.open("xb") as out:
+            created=True
+            while not cancelled():
+                if time.monotonic()>=next_check:
+                    check_free_floor(destination.parent);next_check=time.monotonic()+.5
+                block=inp.read(1024*1024)
+                if not block:
+                    return
+                out.write(block)
+            raise InterruptedError("Test render save cancelled.")
+    except BaseException:
+        if created:
+            with suppress(OSError):
+                destination.unlink()
+        raise
+
+
 def _comparison_frames(app, job, folder, stopped):
     """Decode small display copies only after the real render has completed."""
     from pipeline import _PIXELS, _VIDEO_INPUT, _run
+    if getattr(app,"public_setup",False):app.validate_public_tools(job.model_key)
     info = probe(app.ffprobe, job.input, cancelled=stopped)
     # Display every output frame on demand. Both views are fitted to identical
     # bounds, taking anamorphic pixels and FFmpeg autorotation into account.
@@ -1571,6 +2470,14 @@ def _comparison_frames(app, job, folder, stopped):
     # Never retain more source frames than playback could reference.
     needed = int((job.frames - 1) * source / target) + 1
     seek = job.preview_start + info["video_offset"]
+    check_space([(folder,width*height*3*(needed+job.frames))])
+    next_check=0.0
+    def stop_display():
+        nonlocal next_check
+        if stopped():return True
+        if time.monotonic()>=next_check:
+            check_free_floor(folder);next_check=time.monotonic()+.5
+        return False
     counts = []
     for path, stream, start, vf, count, name in (
             (job.input, info["video_index"], seek, ",".join(filters), needed, "source"),
@@ -1580,7 +2487,7 @@ def _comparison_frames(app, job, folder, stopped):
                 "-i", str(path), "-map", f"0:{stream}", "-an", "-sn", "-dn",
                 "-vf", vf, "-fps_mode", "passthrough", "-frames:v", str(count),
                 "-threads:v", "1", "-f", "rawvideo", name + ".rgb"]
-        n = _run(app.ffmpeg, args, count, lambda _: None, stopped, folder, "preparing preview")
+        n = _run(app.ffmpeg, args, count, lambda _: None, stop_display, folder, "preparing preview")
         if (n < 1 or (name == "render" and n != job.frames)
                 or (folder / (name + ".rgb")).stat().st_size != n * width * height * 3):
             raise ValueError("Incomplete preview. Try a different section.")
@@ -1597,6 +2504,8 @@ class Comparison:
         self.options = owner.render_options()
         clip = owner.preview_results[self.path]
         self.worker = self.cache = self.job = self.timer = None
+        self.saver = None
+        self.saved_error = None
         self.files = []
         self.stopped = threading.Event()
         self.closing = False
@@ -1627,19 +2536,30 @@ class Comparison:
         self.start_label.pack(side="left", padx=(8, 0))
         self.render = owner.action(top, "Render preview", self.start, True)
         self.render.pack(side="right")
-        self.limit = max(0., clip.duration - 3)
         self.duration = clip.duration
+        target = self.options[5] or clip.source * self.options[1]
+        self.lengths = comparison_lengths(clip,target)
+        values=tuple(f"{n:g} s" for n in self.lengths)
+        default = min(self.lengths,key=lambda n:abs(n-.5)) if self.lengths else .25
+        self.length = tk.StringVar(top,f"{default:g} s")
         self.range_label = owner.label(top, "", small, MUTED)
-        self.range_label.pack(side="right", padx=14)
+        self.range_label.pack(side="right", padx=8)
+        self.length_box=ttk.Combobox(top,textvariable=self.length,values=values,state="readonly",width=6,style="Small.TCombobox")
+        self.length_box.pack(side="right",padx=7)
+        self.length_box.bind("<<ComboboxSelected>>",lambda _e:self.length_changed())
         style = ttk.Style(w)
         style.configure("Preview.Horizontal.TScale", background=ACCENT, troughcolor=BORDER,
                         darkcolor=ACCENT, lightcolor=ACCENT, bordercolor=PANEL,
                         sliderlength=14, sliderthickness=14)
         style.map("Preview.Horizontal.TScale", background=[("disabled", MUTED), ("active", TEXT)])
-        self.seek = ttk.Scale(top, from_=0, to=max(.01, self.limit),
+        self.limit=max(0.,clip.duration-default)
+        self.seek = ttk.Scale(top, from_=0, to=max(.01,self.limit),
                               style="Preview.Horizontal.TScale", command=self.segment)
         self.seek.pack(side="left", fill="x", expand=True)
-        self.seek.configure(state="normal" if self.limit else "disabled")
+        self.seek.configure(state="normal" if self.limit and values else "disabled")
+        if not values:
+            self.length_box.configure(state="disabled")
+            self.render.configure(state="disabled")
         self.segment(0)
         self.views = []
         self.headings = []
@@ -1684,10 +2604,13 @@ class Comparison:
             button.pack(side="left", padx=(0, 7))
         self.exit = owner.action(controls, "Close", self.close)
         self.exit.pack(side="right")
+        self.save = owner.action(controls, "Save test render", self.save_render)
+        self.save.configure(state="disabled")
+        self.save.pack(side="right",padx=(0,7))
         self.position = owner.label(controls, "", ("Consolas", -14), TEXT)
         self.position.pack(side="left", padx=12)
-        hint = ("Choose a start point to compare three seconds of motion." if self.limit else
-                "Render the full clip to compare the original and interpolated motion.")
+        hint=("Choose a start and length. Preview uses the selected model, FPS and quality. Silent; temporary until saved."
+              if self.lengths else "This resolution and FPS exceed the short-preview budget. Select a lower target FPS to compare.")
         self.note = owner.label(w, hint, small, MUTED, justify="left", wraplength=800, height=2)
         self.note.pack(fill="x", pady=(4, 0))
         self.idle_views()
@@ -1702,15 +2625,26 @@ class Comparison:
         w.grab_set()
         w.focus_set()
 
+    def chosen_seconds(self):
+        return float(self.length.get().split()[0])
+
+    def length_changed(self):
+        self.limit=max(0.,self.duration-self.chosen_seconds())
+        value=min(self.limit,float(self.seek.get()))
+        self.seek.configure(to=max(.01,self.limit),state="normal" if self.limit else "disabled")
+        self.seek.set(value)
+        self.segment(value)
+
     def segment(self, value):
         start = min(self.limit, float(value))
         self.start_label.configure(text=f"{start:.2f} s")
-        end = min(start + 3, self.duration)
-        self.range_label.configure(text=f"End   {end:.2f} s" if self.duration else "Up to 3 s")
+        end = min(start + self.chosen_seconds(), self.duration)
+        self.range_label.configure(text=f"End {end:.2f} s")
         if self.files:
+            changed=abs(start-self.offset)>=.005 or abs(self.chosen_seconds()-self.segment_length)>.001
             self.note.configure(text=(
-                f"Showing the preview from {self.offset:.2f} s. Render again to see the new selection."
-                if abs(start - self.offset) >= .005 else self.playback_hint))
+                f"Showing preview from {self.offset:.2f} s. Render again to see the changed selection."
+                if changed else self.playback_hint))
 
     def idle_views(self):
         poster = getattr(self.owner, "poster", None)
@@ -1718,8 +2652,17 @@ class Comparison:
             view.delete("all")
             x, y = view.winfo_width() // 2, view.winfo_height() // 2
             if i == 0 and poster:
-                size = max(1, math.ceil(poster.width() / 400), math.ceil(poster.height() / 225))
-                view.image = poster.subsample(size, size)
+                # Match the rendered comparison's display bounds without
+                # rounding a slightly oversize poster down to half its size.
+                pw, ph = poster.width(), poster.height()
+                candidates = [(min(400 // math.ceil(pw / d), 225 // math.ceil(ph / d)), d)
+                              for d in range(1, 17)]
+                zoom, divisor = max(candidates, key=lambda pair: pair[0] / pair[1])
+                if zoom:
+                    view.image = poster.copy(zoom=zoom, subsample=divisor)
+                else:
+                    size = max(1, math.ceil(pw / 400), math.ceil(ph / 225))
+                    view.image = poster.subsample(size, size)
                 view.create_image(x, y, image=view.image, tags="frame")
             else:
                 view.create_text(x, y, text="Preview not rendered" if i else "Original clip",
@@ -1747,10 +2690,12 @@ class Comparison:
             self.show(round(min(1, max(0, position)) * (self.count - 1)))
 
     def start(self):
-        if self.worker or self.closing:
+        if self.worker or self.saver or self.closing or not self.lengths:
             return
         self.release()
-        self.offset = float(self.seek.get())
+        self.offset = min(self.limit,float(self.seek.get()))
+        self.segment_length=self.chosen_seconds()
+        self.length_box.configure(state="disabled")
         self.seek.configure(state="disabled")
         self.render.configure(state="disabled")
         self.exit.configure(text="Cancel")
@@ -1773,7 +2718,9 @@ class Comparison:
                 job = preview.register(self.path.name, *self.options[:5], 0)
                 job.input, job.audio = self.path, False
                 job.preview_start = self.offset
-                job.target_fps, job.protect_cuts, job.anti_warp = self.options[5:]
+                job.preview_seconds = self.segment_length
+                job.target_fps, job.protect_cuts, job.anti_warp = self.options[5:8]
+                job.cadence = bool(self.options[8]) if len(self.options)>8 else False
                 job.cancel = self.stopped
                 self.job = job
                 preview.perform(job)
@@ -1798,6 +2745,7 @@ class Comparison:
             self.close()
             return
         self.seek.configure(state="normal" if self.limit else "disabled")
+        self.length_box.configure(state="readonly")
         self.render.configure(state="normal")
         self.exit.configure(text="Close")
         if not self.error:
@@ -1818,9 +2766,46 @@ class Comparison:
         self.timeline.focus_set()
         for button in self.buttons:
             button.configure(state="normal")
+        self.save.configure(state="normal")
         self.index = -1
         self.show(0)
         self.toggle()
+
+    def save_render(self):
+        if not self.files or self.worker or self.saver or self.closing or not self.job or not self.job.output:
+            return
+        output=self.job.output
+        path=filedialog.asksaveasfilename(parent=self.window,title="Save the actual silent test render",
+            defaultextension=output.suffix,initialdir=str(self.owner.app.output),
+            initialfile=output.stem+" - test"+output.suffix,
+            filetypes=[(output.suffix.upper().lstrip(".")+" video","*"+output.suffix)])
+        if not path:
+            return
+        dest=Path(path)
+        if dest.suffix.lower()!=output.suffix.lower() or dest.resolve()==self.path.resolve():
+            self.note.configure(text="Choose a new filename with the rendered file extension.",fg=BAD)
+            return
+        self.save.configure(state="disabled")
+        self.render.configure(state="disabled")
+        self.saved_error=None
+        def copy():
+            try: save_sample_file(output,dest,self.stopped.is_set)
+            except (ValueError,OSError,InterruptedError) as exc:self.saved_error=clean_error(exc)
+        self.saver=threading.Thread(target=copy,daemon=True,name="RiftDesk test export")
+        self.saver.start()
+        def poll_save():
+            if self.saver.is_alive():
+                self.window.after(80,poll_save)
+                return
+            self.saver=None
+            if self.closing:
+                self.close()
+                return
+            self.save.configure(state="normal")
+            self.render.configure(state="normal")
+            self.note.configure(text=self.saved_error or ("Test render saved: "+dest.name),
+                                fg=BAD if self.saved_error else GOOD)
+        self.window.after(80,poll_save)
 
     def show(self, index):
         if index == self.index:
@@ -1894,6 +2879,7 @@ class Comparison:
         if not self.closing:
             self.idle_views()
         self.position.configure(text="")
+        self.save.configure(state="disabled")
         for button in self.buttons:
             button.configure(state="disabled")
         if self.cache:
@@ -1948,8 +2934,7 @@ def main(argv=None):
     if os.name == "nt":
         with suppress(Exception):
             import ctypes
-            if os.environ.get("RIFTDESK_APP_ID"):
-                ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(os.environ["RIFTDESK_APP_ID"])
+            configure_windows_identity()
             ctypes.windll.shcore.SetProcessDpiAwareness(1)
     root = tk.Tk()
     if args.smoke_ui:
@@ -1976,8 +2961,13 @@ def main(argv=None):
     finally:
         if window is None:
             app.shutdown()
-        elif not window.closing:
-            window.app.shutdown()
+        else:
+            window.notifications.dispose()
+            if window.presence is not None:
+                with suppress(Exception):
+                    window.presence.close()
+            if not window.closing:
+                window.app.shutdown()
 
 
 if __name__ == "__main__":

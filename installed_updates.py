@@ -27,6 +27,17 @@ LATEST = REPO + "/releases/latest"
 MAX_METADATA = 1024 * 1024
 HIDDEN = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 LOCK_TIMEOUT = 10
+RELEASE_PAGE = "https://github.com/bruhdreamyxr-alt/riftdesk/releases"
+
+def _private_dev_enabled():
+    # Public launcher clears RIFTDESK_TEST_BUILD. Private authenticated access
+    # and legacy executable replacement need an explicit opt-in as well.
+    return (os.environ.get("RIFTDESK_TEST_BUILD") == "1"
+            and os.environ.get("RIFTDESK_PRIVATE_UPDATES") == "1")
+
+def _require_private_dev():
+    if not _private_dev_enabled():
+        raise ValueError("Unsigned updates are manual-only. Open the official release page to review and download.")
 
 
 class UpdateLocked(RuntimeError):
@@ -67,6 +78,15 @@ class Release:
     asset_id: int
     digest: str
     private: bool = False
+    manual_only: bool = True
+    tag: str | None = None
+
+    @property
+    def release_url(self):
+        # Never trust a release's HTML URL or asset browser URL.
+        _version(self.version)
+        tag = self.tag if self.tag in (self.version, "v" + self.version) else "v" + self.version
+        return RELEASE_PAGE + "/tag/" + tag
 
 
 @dataclass(frozen=True)
@@ -96,6 +116,7 @@ def _public(endpoint, accept):
 
 
 def _gh(endpoint, accept):
+    _require_private_dev()
     # The bundled launcher intentionally restricts PATH to bin and System32.
     # Check the standard CLI locations explicitly. Never ask for or store tokens.
     paths = [Path(os.environ[key]) / "GitHub CLI" / "gh.exe"
@@ -106,7 +127,7 @@ def _gh(endpoint, accept):
     if not exe:
         raise ValueError("The release is private or unavailable. Install GitHub CLI and sign in with gh auth login.")
     env = dict(os.environ, GH_PROMPT_DISABLED="1", GH_NO_UPDATE_NOTIFIER="1", GH_NO_EXTENSION_UPDATE_NOTIFIER="1")
-    for key in ("GH_TOKEN", "GITHUB_TOKEN", "GH_HOST", "GH_DEBUG"):
+    for key in ("GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN", "GH_HOST", "GH_DEBUG", "GH_CONFIG_DIR"):
         env.pop(key, None)
     return dict(args=[exe, "api", "--hostname", "github.com", "--method", "GET",
                       "--header", "Accept: " + accept, endpoint],
@@ -120,6 +141,10 @@ def _metadata():
         private = False
     except HTTPError as exc:
         exc.close()
+        if not _private_dev_enabled():
+            if exc.code == 404:
+                return None, False
+            raise ValueError("Public GitHub release information is unavailable. Try again later.") from None
         if exc.code not in (401, 403, 404, 429):
             raise ValueError("GitHub could not provide release information. Try again later.") from None
         result = subprocess.run(**_gh(LATEST, "application/vnd.github+json"), timeout=35, stdout=subprocess.PIPE)
@@ -133,9 +158,10 @@ def _metadata():
     return _object(raw), private
 
 
-def check_for_update(root):
+def check_for_update(root, *, asset_name="RiftDesk.exe"):
     current = app_version(root)
     data, private = _metadata()
+    if data is None:return None
     if data.get("draft") is not False or data.get("prerelease") is not False:
         raise ValueError("RiftDesk requires a published stable release.")
     tag = data.get("tag_name")
@@ -143,15 +169,17 @@ def check_for_update(root):
     if _version(version) <= _version(current):
         return None
     assets = data.get("assets")
-    if not isinstance(assets, list) or sum(isinstance(a, dict) and a.get("name") == "RiftDesk.exe" for a in assets) != 1:
-        raise ValueError("GitHub did not provide a unique RiftDesk.exe release.")
-    asset = _asset(assets, "RiftDesk.exe", 2**31 - 1)
+    if not isinstance(assets, list) or sum(isinstance(a, dict) and a.get("name") == asset_name for a in assets) != 1:
+        raise ValueError("A compatible automatic update asset is not published. Open the official release page for setup instructions.")
+    asset = _asset(assets, asset_name, 2**31 - 1)
     if not asset.digest:
         raise ValueError("GitHub did not provide the required SHA-256 digest.")
-    return Release(current, version, asset.size, asset.id, asset.digest, private)
+    return Release(current, version, asset.size, asset.id, asset.digest, private, not _private_dev_enabled(), tag)
 
 
 def _download(release, output, report, cancelled):
+    _require_private_dev()
+    if release.manual_only:raise ValueError("This unsigned release is manual-only.")
     endpoint = f"{REPO}/releases/assets/{release.asset_id}"
     accept = "application/octet-stream"
     deadline = time.monotonic() + 3600
@@ -207,6 +235,8 @@ def _launcher():
 
 
 def stage_update(root, release, report, cancelled):
+    _require_private_dev()
+    if release.manual_only:raise ValueError("This unsigned release is manual-only.")
     _check_cancel(cancelled)
     target = _launcher()
     if app_version(root) != release.current or _version(release.version) <= _version(release.current):
@@ -245,7 +275,9 @@ def _validate(plan):
 
 
 def schedule_install(plan):
-    """Check the bundled UI first. Never close a working app on a failed preflight."""
+    """Private test only: never execute an unsigned public update."""
+    _require_private_dev()
+    if plan.release.manual_only:raise ValueError("This unsigned release is manual-only.")
     try:
         def preflight():
             _validate(plan)
@@ -280,6 +312,8 @@ def _prepare_backup(plan, backup):
 
 
 def _replace(plan, retry=None):
+    _require_private_dev()
+    if plan.release.manual_only:raise ValueError("This unsigned release is manual-only.")
     backup = plan.stage.with_suffix(".backup")
     while True:
         try:
@@ -343,6 +377,7 @@ def _retry_prompt(target):
 
 
 def _apply():
+    _require_private_dev()
     import ctypes
     from ctypes import wintypes
     # pythonw has no sys.stdin. Read the inherited handoff handle directly.

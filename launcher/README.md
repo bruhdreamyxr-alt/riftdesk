@@ -1,28 +1,44 @@
-# Windows x64 standalone build
+# Windows x64 public launcher and private test builder
 
-The release asset is **RiftDesk.exe**. The Python and Tcl/Tk runtime, tools, models, sample, and application are inside the executable. It validates each file against a compiled SHA-256 manifest and prepares a per-user copy in `%LOCALAPPDATA%\RiftDesk\Builds\<build-id>`. Each build gets a separate directory. The launcher starts the bundled interpreter with an isolated module path. The optional PyTorch runtime has a separate import step for NVIDIA users.
+## Public distribution (app-only)
 
-The launcher uses up to four workers to verify the full inventory, opening the embedded archive only for missing or damaged files. The build also includes precompiled copies of the standard library modules imported by the desktop. These are covered by the same inventory as the rest of the runtime.
+`RiftDesk-Setup.exe` is a small verified-cache launcher containing source, first-party branding and a sample, not third-party Python/FFmpeg/NCNN/model/VapourSynth/MS redistributables. Build on Windows x64 with CPython 3.14 and the built-in .NET Framework C# compiler:
 
-## Rebuild
+~~~powershell
+py -3.14 -B launcher/build_public.py C:\Build\dist\RiftDesk-Setup.exe
+~~~
 
-Use Windows x64, CPython 3.14 with Tcl/Tk, and the .NET Framework 4.x C# compiler. No NuGet, PyInstaller, or system-wide installation is part of the distributed app. For a rebuilt version, start with the verified dependency folders from a previous standalone build. **Setup → App folder** opens the local build containing them. Use the extraction script below to stage only the currently supported dependencies.
+The launcher validates a local fixed-drive official PSF-signed CPython 3.14 x64 installation and Tcl/Tk, without searching arbitrary PATH or using a potentially auto-installing Python launcher. It refuses unexpected files/directories or links in the immutable app cache and validates manifest hashes before launching. It maintains separate registration from older bundled builds. No downloads or launch of unsigned updates. First-run dependency setup is opt-in inside the app.
+
+Optional **audit-approved native helpers** must be the exact three pinned files, with separately supplied audited notices. The public builder explicitly validates their approved hashes and sizes. If omitted, the setup clearly uses classic NCNN rendering with unavailable native motion options disabled.
+
+~~~powershell
+py -3.14 -B launcher/build_public.py C:\Build\dist\RiftDesk-Setup.exe --native-helpers C:\Approved\bin --native-notices C:\Approved
+~~~
+
+Use an unused output filename. `--launcher-self-test` checks extraction; `--smoke-ui` uses the approved installed Python and checks app startup, without installer registration, provider downloads, Discord or update checks. Dependency-backed rendering tests must use separately verified local provider roots. The public installer is manual-update only via the official release page, not a replacement asset for older bundled automatic updaters.
+
+## Private local test bundle (not for public distribution)
+
+
+
+Use Windows x64, CPython 3.14 with Tcl/Tk, and the .NET Framework 4.x C# compiler. No NuGet, PyInstaller, or system-wide installation is part of the distributed app. For a rebuilt version, start with the verified dependency folders from a previous standalone build. **Settings → Manage tools & updates → App folder** opens the local build containing them. Use the extraction script below to stage only the currently supported dependencies.
 
 | Staged folder | Contents |
 |---|---|
 | `bin` | Static FFmpeg and ffprobe, native NCNN engines with matching DLLs, portable VapourSynth, models and plugins |
-| `models` | Six RIFE 4.23–4.26 variants alongside the default 4.26 model in bin/vulkan426 |
-| `Practical-RIFE` | Practical-RIFE source and SHA-256 checked 4.26 checkpoint |
+| `models` | Four RIFE 4.25/4.26 variants (4.25, Heavy, Lite, 4.26 Large) alongside the standard 4.26 model in `bin/vulkan426` |
+| `Practical-RIFE` | Not included in 1.0; NVIDIA-only options remain hidden |
 | `licenses` | Dependency licenses, build information and model source manifests |
 
 Keep developer files, test output and credentials out of staging. The release builder packages only those folders and the application files named in the script. To stage exactly the approved dependency set from a previously downloaded EXE, use the included extraction script.
 
 ```powershell
 py -3.14 -B launcher/stage_release.py C:\Downloads\RiftDesk.exe C:\Build\payload
-py -3.14 -B launcher/build_standalone.py C:\Build\payload C:\Build\dist\RiftDesk.exe
+py -3.14 -B launcher/build_standalone.py C:\Build\payload C:\Build\dist\RiftDesk.exe --private-test
 ```
 
-The inventory file emitted beside the EXE is for build verification. Users need only the EXE. When changing an upstream component, verify it independently and update the pinned dependency list before building.
+Use an approved payload matching the current inventory; older public EXEs do not include the new timed helper or worker. Place the verified timed helper at `bin/vulkan426/rift-anti-warp-timed.dll` in the source checkout (git-ignored). The full builder requires `--private-test` and must not be published. Public releases use `build_public.py`. Windows PE Product/File version is generated from `VERSION` and the same value is embedded in the runtime manifest. The inventory file emitted beside the EXE is for build verification. Users need only the EXE. When changing an upstream component, verify it independently and update the pinned dependency list before building.
 
 ## Offline acceptance
 
@@ -35,7 +51,7 @@ $job.ExitCode
 Get-Content C:\Build\fresh-test\checks.jsonl
 ```
 
-This creates the native windows offscreen and runs a real short render on every bundled Vulkan model, VapourSynth RIFE and DAIN. Exit code 0 and `passed.txt` indicate success. The NVIDIA-only runtime needs separate hardware testing.
+This creates the native windows offscreen and runs a real short render on every bundled Vulkan model, and VapourSynth RIFE. Exit code 0 and `passed.txt` indicate success. The NVIDIA-only runtime needs separate hardware testing.
 
 ## Startup measurements
 

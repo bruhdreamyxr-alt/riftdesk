@@ -7,6 +7,8 @@ import unittest
 from unittest.mock import patch
 from zipfile import ZipFile
 
+import sys
+sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
 import updates as u
 
 PIN = {"owner": "owner", "repo": "rift"}
@@ -26,6 +28,7 @@ def fake_release(extra=None):
 
 class TestUpdates(unittest.TestCase):
     def setUp(self):
+        self.enterContext(patch.dict(os.environ,RIFTDESK_TEST_BUILD="1",RIFTDESK_PRIVATE_UPDATES="1"))
         self.temp = TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name)
@@ -45,6 +48,15 @@ class TestUpdates(unittest.TestCase):
         u._check_cancel(cancelled)
         destination.write_bytes(self.payload[asset.id])
         progress(offset + asset.size, self.update.size)
+
+    def test_public_source_check_delegates_anonymous_no_cli(self):
+        import installed_updates
+        with patch.dict(os.environ,RIFTDESK_TEST_BUILD="0",RIFTDESK_PRIVATE_UPDATES="0"):
+            with patch.object(installed_updates,"check_for_update",return_value=None) as public, patch.object(u,"_gh_cmd") as gh:
+                self.assertIsNone(u.check_for_update(self.root))
+                public.assert_called_once_with(self.root);gh.assert_not_called()
+            with self.assertRaisesRegex(ValueError,"manual-only"):u.stage_update(self.root,self.update)
+            with self.assertRaisesRegex(ValueError,"manual-only"):u._apply(self.root,self.root/"stage")
 
     def test_manifest_and_install_preserve_tools_pin(self):
         zip_path = self.root / u.ZIP_NAME

@@ -54,7 +54,18 @@ def _prediction_reuse(slots, factor, frame_bytes):
     return replay
 
 
-def request(path, width, height, n, count, workers, holds):
+def prediction_budget(n, count, skip=()):
+    """Potential non-source, non-final-hold predictions on the output grid.
+    The worker may generate fewer for identical source pairs; only its
+    validated footer represents actual predictions.
+    """
+    skipped = set(skip)
+    return sum(1 for j in range(count)
+               if (j + 1) not in skipped and (j * n) % count
+               and j * n // count < n - 1)
+
+
+def request(path, width, height, n, count, workers, holds, *, smooth=False, cadence=False):
     folder = str(path.resolve()).encode("utf-16le")
     if not (2 <= n <= count <= min(n * 16, 60000) and workers in (1, 2)
             and 0 < len(folder) <= 65534 and 0 < width <= 16384 and 0 < height <= 16384
@@ -65,6 +76,12 @@ def request(path, width, height, n, count, workers, holds):
         if not 1 <= index <= count:
             raise ValueError("Invalid cut index.")
         flags[index - 1] = 1
+    # Frame zero is always a source frame. Its unused second bit opts this
+    # job into quarter-step correction. Old workers still emit frame zero.
+    if smooth and count == 4 * n:
+        flags[0] |= 2
+    if cadence and count in (2*n, 4*n):
+        flags[0] |= 4
     return _HEADER.pack(width, height, n, count, workers, len(folder)//2) + folder + flags
 
 
@@ -131,14 +148,15 @@ class VulkanWorker:
                 self._close()
 
     def prepare(self, model, source, width, height, n, count, gpu, threads, holds, cuts,
-                progress, cancelled, selected, *, guard=None):
+                progress, cancelled, selected, *, guard=None, cadence=False):
         if not self._eligible(model, gpu):
             return None
         sizes = [0] * n
         _sequence(source, n, cancelled, dimensions=(width, height), sizes=sizes)
+        cadence = bool(cadence and count in (2*n, 4*n))
         replay = {}
         plan = (_reuse_plan(source, sizes, cuts, count, cancelled)
-                if count % n == 0 and count // n in (2, 4, 8, 16) else None)
+                if not cadence and count % n == 0 and count // n in (2, 4, 8, 16) else None)
         if plan is not None:
             packed, slots = plan
             if not packed:
@@ -147,15 +165,24 @@ class VulkanWorker:
             if replay is None:
                 return None
 
+        changed_slots = set()
         def frames(finished):
+            changed_slots.clear()
             with self.lock:
                 if cancelled() or finished.is_set():
                     raise InterruptedError
                 try:
                     sequence = self._render(model, source, width, height, n, count, gpu,
-                                            threads, holds, progress, cancelled, selected, finished, replay)
-                    if guard is not None and count == 2 * n:
-                        yield from guard.frames(sequence, holds)
+                                            threads, holds, progress, cancelled, selected, finished, replay,
+                                            smooth=guard is not None and guard.factor == 4,
+                                            cadence=cadence, changed_slots=changed_slots,
+                                            antiwarp=guard.factor if guard is not None and
+                                            count == guard.factor * n else 0)
+                    if guard is not None and count == guard.factor * n:
+                        if cadence:
+                            yield from guard.frames(sequence, holds, cadence_skips=changed_slots)
+                        else:
+                            yield from guard.frames(sequence, holds)
                     else:
                         yield from sequence
                 except InterruptedError:
@@ -169,10 +196,12 @@ class VulkanWorker:
                         self.disabled = True
                         raise WorkerFailure("Vulkan streaming failed. Retrying with classic RIFE.") from exc
 
-        return RawFrameStream(frames, width, height, count)
+        raw = RawFrameStream(frames, width, height, count)
+        raw.cadence_changed = changed_slots
+        return raw
 
     def _render(self, model, source, width, height, n, count, gpu, threads, holds,
-                progress, cancelled, selected, finished, replay=None):
+                progress, cancelled, selected, finished, replay=None, *, smooth=False, antiwarp=0, cadence=False, changed_slots=None):
         key = (str(model), gpu)
         if self.timer:
             self.timer.cancel()
@@ -199,37 +228,69 @@ class VulkanWorker:
                 magic, self.queues = _STATUS.unpack(proc.stdout.read(_STATUS.size))
                 if magic != 0x52444630 or not self.queues:
                     raise WorkerFailure("Worker initialization failed.")
-            profile = ("native", *key, width, height, count / n)
-            limit = int(threads.split(":")[1])
-            workers = vulkan_profile.select_threads(profile, limit, self.queues, frames=count-n)
-            selected(workers)
             # Ask the worker for inexpensive placeholders instead of re-running
             # the network. Consume every placeholder to keep the pipe aligned.
             replay = replay or {}
             originals, cached = set(replay.values()), {}
             skip = set(holds).union(replay) if replay else holds
-            proc.stdin.write(request(source, width, height, n, count, workers, skip))
+            nominal = prediction_budget(n, count)
+            expected = prediction_budget(n, count, skip)
+            cpus, available_mib = system_resources()
+            limit = int(threads.split(":")[1])
+            cap = vulkan_profile.native_limit(limit, self.queues, width, height,
+                                               cpus, available_mib)
+            profile = vulkan_profile.native_key(model, gpu, width, height, n, count,
+                                                self.queues, available_mib, antiwarp=antiwarp,
+                                                smooth=smooth, predictions=expected)
+            calibratable = not cadence and not replay and expected >= max(8, nominal * .85)
+            # Replayed/cut-heavy jobs cannot provide comparable measurements.
+            # They honor the live safety cap without consuming calibration probes.
+            workers = (vulkan_profile.select_threads(profile, cap, self.queues,
+                                                       frames=expected, sustained=True)
+                       if calibratable else cap)
+            selected(workers)
+            proc.stdin.write(request(source, width, height, n, count, workers, skip, smooth=smooth, cadence=cadence))
             proc.stdin.flush()
             progress(0, count, 0)
             begin = time.monotonic()
+            read_wait = 0.0
             buf = bytearray(width * height * 3)
             for i in range(1, count+1):
+                read_start = time.monotonic()
+                if cadence:
+                    tag = proc.stdout.read(1)
+                    if tag not in (b"\x00", b"\x01"):
+                        raise WorkerFailure("Invalid cadence frame tag.")
+                    if tag == b"\x01":
+                        changed_slots.add(i)
                 if proc.stdout.readinto(buf) != len(buf):
                     raise WorkerFailure("Incomplete RGB frame.")
                 last = time.monotonic()
+                read_wait += last - read_start
                 if last - last_report >= .25:
                     progress(i, count, round(i / max(.001, last - start), 2))
                     last_report = last
                 if i in originals:
                     cached[i] = bytes(buf)  # next readinto overwrites the buffer
                 yield cached[replay[i]] if i in replay else buf
+            read_start = time.monotonic()
             magic, generated = _STATUS.unpack(proc.stdout.read(_STATUS.size))
+            completed_at = time.monotonic()
+            read_wait += completed_at - read_start
             if magic != 0x52444631 or generated > count or proc.poll() is not None:
                 raise WorkerFailure("Invalid worker response.")
             if cancelled():
                 raise InterruptedError
-            if limit >= 2 and not replay:
-                vulkan_profile.record_run(profile, workers, generated, time.monotonic()-begin, self.queues)
+            if cap >= 2 and calibratable and not finished.is_set():
+                end_mib = system_resources()[1]
+                elapsed = completed_at - begin
+                # Learn only with stable memory class. Producer read wait
+                # rejects consumer-limited runs; wall throughput remains the
+                # compared metric, not a claim of GPU-only inference speed.
+                if vulkan_profile.memory_band(end_mib) == vulkan_profile.memory_band(available_mib):
+                    vulkan_profile.record_run(profile, workers, generated, elapsed, self.queues,
+                                              sustained=True, expected=expected,
+                                              wait_ratio=read_wait/max(.001, elapsed))
             progress(count, count, round(count / max(.001, time.monotonic()-start), 2))
             success = True
         finally:
