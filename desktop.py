@@ -28,6 +28,7 @@ from notifications import WindowsNotifications, configure_windows_identity
 from diagnostics import Diagnostics, classify_error
 from recovery import fingerprint_source, source_matches, record_options, SAMPLE_BYTES
 from storage_guard import estimate_storage, check_space, check_free_floor, human_bytes, StorageError
+from provider_workflow import make_plan,run_plan
 try:
     from presence import DiscordPresence
 except ImportError:
@@ -378,6 +379,10 @@ class Desktop(Studio):
         self.public_setup = bool(getattr(app,"public_setup",False))
         self.update_helper = "installed_updates" if self.standalone or self.public_setup else "updates"
         self.stop_setup = threading.Event()
+        self._bundle_status={}
+        self._bundle_active=False
+        self._bundle_percent=0
+        self._bundle_text=""
         self.closing = False
         self.selected = []
         self.comparison = None
@@ -1936,6 +1941,18 @@ class Desktop(Studio):
                 self.notifications.dispose()
                 self.root.destroy()
                 return
+            elif kind == "provider_bundle_progress":
+                key,state,overall,fraction=data
+                self._bundle_status[key]=(state,fraction)
+                self._bundle_percent=max(self._bundle_percent,min(100,max(0,overall*100)))
+                self._bundle_text=f"{state}: "+{"ffmpeg":"media tools","rife":"RIFE models","vs":"VapourSynth"}.get(key,key)
+                self.setup_contents()
+            elif kind == "provider_bundle_done":
+                result,summary=data
+                self._bundle_active=False
+                self._bundle_text=summary
+                self.notice.set(summary)
+                self.setup_contents()
             elif kind == "download":
                 self.notice.set(data)
                 self.setup_contents()
@@ -2045,7 +2062,7 @@ class Desktop(Studio):
             "Tools and setup", f"{version}   ·   {edition}", 564)
         self.setup_window = window
         self.update_button = self.action(top, "Official releases" if self.public_setup else "Check for updates",
-            self.official_release_page if self.public_setup else lambda: self.launch_update("check"), True)
+            self.official_release_page if self.public_setup else lambda: self.launch_update("check"), not self.public_setup)
         self.update_button.pack(side="right")
 
         tools = tk.Frame(body, bg=PANEL)
@@ -2061,18 +2078,32 @@ class Desktop(Studio):
         actions.pack(fill="x", side="bottom", pady=(12, 9))
         self.install_button = self.action(actions, "Get RIFE 4.26", self.get_vulkan)
         if self.public_setup:
-            self.install_button.configure(text="Get RIFE models")
-            self.install_button.pack(side="right")
-            self.ffmpeg_button=self.action(actions,"Get media tools",lambda:self.download_provider("ffmpeg"))
-            self.ffmpeg_button.pack(side="right",padx=6)
-            self.ffmpeg_choose=self.action(actions,"Use installed tools",self.choose_media_tools)
-            self.ffmpeg_choose.pack(side="left")
-            secondary=tk.Frame(body,bg=PANEL);secondary.pack(side="bottom",fill="x",pady=(4,0))
-            helper=("Optimized worker and anti-warp helpers verified" if self.app.public_native and self.app.public_antiwarp else
-                    "Classic NCNN path; native motion helpers unavailable")
-            self.label(secondary,helper,SMALL,MUTED,wraplength=370,justify="left").pack(side="left",fill="x",expand=True)
-            self.vs_choose=self.action(secondary,"Optional VapourSynth",self.choose_vapoursynth)
-            self.vs_choose.pack(side="right")
+            # One primary action; granular downloads and manual trust remain
+            # available without forcing the user through three consent prompts.
+            main=tk.Frame(actions,bg=PANEL);main.pack(fill="x",pady=(0,8))
+            self.get_all_button=self.action(main,"Get everything",self.get_everything,True)
+            self.get_all_button.pack(side="right")
+            helper=("Native worker & anti-warp verified" if self.app.public_native and self.app.public_antiwarp else
+                    "Classic NCNN; native motion helpers unavailable")
+            self.label(main,helper,SMALL,MUTED,wraplength=300,justify="left").pack(side="left",fill="x",expand=True)
+            individual=tk.Frame(actions,bg=PANEL);individual.pack(fill="x",pady=(0,7))
+            self.install_button.destroy()
+            self.install_button=self.action(individual,"Get RIFE models",lambda:self.download_provider("rife"))
+            self.ffmpeg_button=self.action(individual,"Get media tools",lambda:self.download_provider("ffmpeg"))
+            self.vs_download=self.action(individual,"Get VapourSynth",lambda:self.download_provider("vs"))
+            for b in (self.ffmpeg_button,self.install_button,self.vs_download):b.pack(side="left",padx=(0,6))
+            manual=tk.Frame(actions,bg=PANEL);manual.pack(fill="x")
+            self.ffmpeg_choose=self.action(manual,"Use installed FFmpeg",self.choose_media_tools)
+            self.ffmpeg_choose.pack(side="left",padx=(0,6))
+            self.vs_choose=self.action(manual,"Manual VapourSynth setup",self.choose_vapoursynth)
+            self.vs_choose.pack(side="left")
+            self.setup_progress_frame=tk.Frame(body,bg=PANEL)
+            self.setup_progress_frame.pack(side="bottom",fill="x",pady=(4,0))
+            self.setup_progress_label=self.label(self.setup_progress_frame,"",SMALL,MUTED)
+            self.setup_progress_label.pack(fill="x")
+            self.setup_progress=ttk.Progressbar(self.setup_progress_frame,maximum=100,style="Render.Horizontal.TProgressbar")
+            self.setup_progress.pack(fill="x",pady=(4,0))
+            self.setup_progress_frame.pack_forget()
         elif self.standalone:
             self.cuda_button = self.action(actions, "Import CUDA ZIP…", self.import_cuda)
             self.cuda_button.pack(side="left", padx=8)
@@ -2104,6 +2135,7 @@ class Desktop(Studio):
         with self.app.lock:
             if self.is_importing() or any(j.status not in TERMINAL for j in self.app.jobs.values()):
                 self.notice.set("Finish active renders before changing local tools.");self.setup_contents();return
+        self._bundle_status={}
         self.stop_setup.clear();self.installing=True
         def worker():
             try:
@@ -2116,18 +2148,53 @@ class Desktop(Studio):
         self.setup_worker=threading.Thread(target=worker,daemon=True,name="RiftDesk verified provider setup")
         self.notice.set(description);self.setup_contents();self.control_state();self.setup_worker.start()
 
+    def get_everything(self):
+        self.setup_selected_providers()
+
     def download_provider(self, tool):
-        from rife_dependency import install_ffmpeg,install_rife_suite
-        if tool=="ffmpeg":
-            title="Download media tools from their publisher?"
-            body="Download Gyan FFmpeg 8.1.1 from its official GitHub release (about 241 MB download, 738 MiB peak setup space plus 1 GiB reserve). RiftDesk verifies pinned archive and file hashes and stores only the needed files locally. No system install or PATH changes."
-            operation=install_ffmpeg
-        else:
-            title="Download RIFE models from their publisher?"
-            body="Download verified executable, runtime DLL and five matching RIFE models from the pinned TNTwise release (about 81 MiB download, 93 MiB setup space plus 1 GiB reserve). Files are checked before use. No system install or PATH changes."
-            operation=install_rife_suite
-        if messagebox.askyesno(title,body+"\n\nDownload now? Nothing is run during setup.",parent=self.setup_window,icon="question"):
-            self.provider_operation(lambda progress,stop:operation(progress=progress,cancelled=stop), "Downloading and verifying publisher files...")
+        self.setup_selected_providers({tool})
+
+    def setup_selected_providers(self,keys=None):
+        import rife_dependency as provider
+        if self.setup_worker or self.comparison or self.closing:return
+        with self.app.lock:
+            if self.is_importing() or any(j.status not in TERMINAL for j in self.app.jobs.values()):
+                self.notice.set("Finish active renders before adding tools.");self.setup_contents();return
+        plan=make_plan(provider,self.app.provider_state,keys)
+        if not plan.components:
+            self.notice.set("Everything selected is already verified." if not plan.blocked else "Automatic setup needs review. "+"; ".join(reason for _,reason in plan.blocked))
+            self.setup_contents();return
+        lines=[f"• {c.title} — {c.publisher}: {human_bytes(c.download)} download" for c in plan.components]
+        omitted=[f"• {key}: {reason}" for key,reason in plan.blocked]
+        body="From the official pinned providers, RiftDesk will download only the missing approved components:\n\n"+"\n".join(lines)
+        body+=f"\n\nTotal download: about {human_bytes(plan.download)}. Conservative setup space allowance: {human_bytes(plan.peak)} plus a 1 GiB free-space reserve."
+        if any(c.key=="vs" for c in plan.components):body+="\nVapourSynth requires an existing supported Microsoft VC++ runtime. Setup never installs the system runtime automatically."
+        if plan.ready:body+="\nAlready verified tools will be kept; no repeat downloads."
+        if omitted:body+="\n\nNot included automatically:\n"+"\n".join(omitted)
+        body+="\n\nVerified files stay in your local dependency folder. No system installation, elevation, PATH changes or unverified downloads. Continue?"
+        if not messagebox.askyesno("Get everything" if keys is None else "Download verified tools",body,parent=self.setup_window,icon="question"):return
+        self._bundle_status={};self._bundle_active=True;self._bundle_percent=0;self._bundle_text="Checking available storage and verified files..."
+        self.stop_setup.clear();self.installing=True
+        def worker():
+            last={}
+            def progress(key,state,overall,fraction):
+                now=time.monotonic();old=last.get(key)
+                if not old or old[0]!=state or now-old[1]>=.15 or fraction>=1:
+                    last[key]=(state,now)
+                    self.events.put(("provider_bundle_progress",(key,state,overall,fraction)))
+            try:result=run_plan(provider,plan,progress=progress,stopped=self.stop_setup.is_set)
+            except Exception as exc:
+                from provider_workflow import SetupResult
+                result=SetupResult((),(("setup",clean_error(exc)),),False)
+            if self.closing:return
+            if result.cancelled:summary="Setup cancelled. Verified completed downloads were kept. Get everything retries missing tools."
+            elif result.failed:summary="Setup incomplete. "+"; ".join(f"{key}: {reason}" for key,reason in result.failed)
+            else:summary="All selected tools are verified and ready."
+            try:self.events.put(("scan",(True,App(self.args),False)))
+            except Exception as exc:self.events.put(("scan",(False,clean_error(exc),False)))
+            self.events.put(("provider_bundle_done",(result,summary)))
+        self.setup_worker=threading.Thread(target=worker,daemon=True,name="RiftDesk combined provider setup")
+        self.notice.set(self._bundle_text);self.setup_contents();self.control_state();self.setup_worker.start()
 
     def choose_media_tools(self):
         from rife_dependency import trust_ffmpeg_folder
@@ -2138,6 +2205,12 @@ class Desktop(Studio):
 
     def choose_vapoursynth(self):
         from rife_dependency import trust_vapoursynth,PROVIDER_GUIDES
+        error=str(self.app.provider_state.get("vs_error", ""))
+        if ("runtime" in error.casefold() and ("microsoft" in error.casefold() or "vc++" in error.casefold())):
+            if messagebox.askyesno("Microsoft runtime required",error+"\n\nRiftDesk never installs the system runtime automatically. Open the official Microsoft instructions?",parent=self.setup_window):
+                import webbrowser
+                webbrowser.open("https://learn.microsoft.com/en-us/cpp/windows/latest-supported-vc-redist/")
+                return
         if not messagebox.askyesno("Optional VapourSynth setup", "VapourSynth is not bundled. Install the official x64 runtime and matching RIFE 4.26 NCNN plugin, IMWRI and model as described in Setup guide. Place imwri.dll beside the RIFE DLL. Configure trusted files already installed? Choose No to open the official runtime instructions.",parent=self.setup_window):
             import webbrowser
             if messagebox.askyesno("Open official instructions?","Open the VapourSynth installation instructions in your browser?",parent=self.setup_window):webbrowser.open(PROVIDER_GUIDES["vapoursynth"])
@@ -2187,49 +2260,72 @@ class Desktop(Studio):
     def setup_contents(self):
         if not getattr(self, "setup_window", None) or not self.setup_window.winfo_exists():
             return
-        tools = [("FFmpeg + ffprobe", "Media tools", self.tool_state["ffmpeg"], False)]
-        variants = [m for m in self.tool_state["models"] if m["id"].startswith("rife-v4")]
-        tools.extend((m["label"], m["backend"], m["available"], m["id"] in ("v426cuda", "v426trt") or (self.public_setup and m["id"]=="rifevs"))
-                     for m in self.tool_state["models"] if not m["id"].startswith("rife-v4"))
-        if variants:
-            tools.insert(3, (f"{len(variants)} more RIFE models", "NCNN / Vulkan", all(m["available"] for m in variants), False))
-        tools.sort(key=lambda item: item[3])
-        # Progress events change the footer only. Rebuild the inventory after a rescan.
+        if self.public_setup:
+            from provider_workflow import components
+            import rife_dependency as provider
+            state=self.app.provider_state
+            tools=[]
+            captions={"ffmpeg":("FFmpeg + ffprobe","Media tools"),"rife":("RIFE models","5 NCNN / Vulkan variants"),"vs":("RIFE v4.26","NCNN / VapourSynth")}
+            for c in components(provider):
+                title,backend=captions[c.key]
+                progress=getattr(self,"_bundle_status",{}).get(c.key)
+                if progress:
+                    label,fraction=progress
+                    step=f"{label} {fraction:.0%}" if label=="Downloading" else label
+                    color=GOOD if label=="Verified" else WARN if label=="Needs review" else MUTED
+                elif state.get(c.ready_key):
+                    step="Trusted external" if state.get("ffmpeg_external" if c.key=="ffmpeg" else "vs_external" if c.key=="vs" else "rife_external") else "Verified"
+                    color=GOOD
+                elif state.get(c.error_key) or state.get("provider_error"):
+                    step="Needs review";color=WARN
+                elif c.install is None:
+                    step="Manual setup";color=WARN
+                else:step="Not installed";color=WARN
+                tools.append((title,backend,step,color))
+        else:
+            tools = [("FFmpeg + ffprobe", "Media tools", self.tool_state["ffmpeg"], False)]
+            variants = [m for m in self.tool_state["models"] if m["id"].startswith("rife-v4")]
+            tools.extend((m["label"], m["backend"], m["available"], m["id"] in ("v426cuda", "v426trt"))
+                         for m in self.tool_state["models"] if not m["id"].startswith("rife-v4"))
+            if variants: tools.insert(3, (f"{len(variants)} more RIFE models", "NCNN / Vulkan", all(m["available"] for m in variants), False))
+            tools.sort(key=lambda item: item[3])
+            tools=[(label,backend,"Found" if available else "Optional" if optional else "Not installed",GOOD if available else MUTED if optional else WARN) for label,backend,available,optional in tools]
         if self._setup_rows != tools:
             self._setup_rows = tools
-            for child in self.setup_list.winfo_children():
-                child.destroy()
-            for label, backend, available, optional in tools:
-                tk.Frame(self.setup_list, height=1, bg=BORDER).pack(fill="x")
-                row = tk.Frame(self.setup_list, bg=PANEL)
-                row.pack(fill="both", expand=True)
-                row.columnconfigure(0, weight=1, uniform="tools")
-                row.columnconfigure(1, weight=1, uniform="tools")
-                row.columnconfigure(2, minsize=114)
-                row.rowconfigure(0, weight=1)
-                self.label(row, label, ("Segoe UI Semibold", -14)).grid(row=0, column=0, sticky="w")
-                self.label(row, backend, ("Segoe UI", -13), MUTED).grid(row=0, column=1, sticky="w")
-                state = "Found" if available else "Optional" if optional else "Not installed"
-                color = GOOD if available else MUTED if optional else WARN
-                self.label(row, f"●   {state}", ("Segoe UI Semibold", -13), color).grid(
-                    row=0, column=2, sticky="e")
-            tk.Frame(self.setup_list, height=1, bg=BORDER).pack(fill="x")
+            for child in self.setup_list.winfo_children():child.destroy()
+            for label,backend,row_status,color in tools:
+                tk.Frame(self.setup_list,height=1,bg=BORDER).pack(fill="x")
+                row=tk.Frame(self.setup_list,bg=PANEL);row.pack(fill="both",expand=True)
+                row.columnconfigure(0,weight=1,uniform="tools");row.columnconfigure(1,weight=1,uniform="tools");row.columnconfigure(2,minsize=134);row.rowconfigure(0,weight=1)
+                self.label(row,label,("Segoe UI Semibold",-14)).grid(row=0,column=0,sticky="w")
+                self.label(row,backend,("Segoe UI",-13),MUTED).grid(row=0,column=1,sticky="w")
+                self.label(row,row_status,("Segoe UI Semibold",-13),color).grid(row=0,column=2,sticky="e")
+            tk.Frame(self.setup_list,height=1,bg=BORDER).pack(fill="x")
         self.recheck.configure(state="disabled" if self.setup_worker else "normal")
         if self.public_setup:
-            self.ffmpeg_button.configure(state="disabled" if self.setup_worker or self.tool_state["ffmpeg"] else "normal")
+            plan=make_plan(provider,state)
+            enabled=lambda key: "normal" if not self.setup_worker and any(c.key==key for c in plan.components) else "disabled"
+            self.get_all_button.configure(text="Everything ready" if len(plan.ready)==3 else "Get everything",state="normal" if not self.setup_worker and plan.components else "disabled")
+            self.ffmpeg_button.configure(state=enabled("ffmpeg"))
+            self.install_button.configure(state=enabled("rife"))
+            self.vs_download.configure(state=enabled("vs"))
             self.ffmpeg_choose.configure(state="disabled" if self.setup_worker else "normal")
             self.vs_choose.configure(state="disabled" if self.setup_worker else "normal")
-        self.install_button.configure(state="disabled" if self.setup_worker or not find_spec("rife_dependency")
-                                      or any(m["id"] == "v426" and m["available"] for m in self.tool_state["models"])
-                                      else "normal")
+            if getattr(self,"_bundle_active",False):
+                if not self.setup_progress_frame.winfo_manager():self.setup_progress_frame.pack(side="bottom",fill="x",pady=(4,0))
+                self.setup_progress.configure(value=self._bundle_percent)
+                self.setup_progress_label.configure(text=f"{self._bundle_text}   ·   {self._bundle_percent:.0f}% transfer")
+            else:self.setup_progress_frame.pack_forget()
+        else:
+            self.install_button.configure(state="disabled" if self.setup_worker or not find_spec("rife_dependency") or any(m["id"]=="v426" and m["available"] for m in self.tool_state["models"]) else "normal")
         if self.installing:
             self.stop_install.pack(side="right", padx=8, before=self.setup_note)
         else:
             self.stop_install.pack_forget()
         self.update_button.configure(state="disabled" if self.setup_worker or not find_spec(self.update_helper) else "normal")
-        hint = ("Required: media tools and RIFE models. Optional: VapourSynth. Explicit downloads use pinned providers." if self.public_setup else "Vulkan supports AMD, Intel and NVIDIA GPUs."
+        hint = ("Get everything checks and downloads all missing verified providers. Manual local-tool setup remains available." if self.public_setup else "Vulkan supports AMD, Intel and NVIDIA GPUs."
                 if self.standalone else "After adding tools, select Check again. See START-HERE.md for setup instructions.")
-        provider_problem=next((self.app.provider_state.get(k) for k in ("provider_error","rife_error","ffmpeg_error") if self.app.provider_state.get(k)),"") if self.public_setup else ""
+        provider_problem=next((self.app.provider_state.get(k) for k in ("provider_error","rife_error","ffmpeg_error","vs_error") if self.app.provider_state.get(k)),"") if self.public_setup else ""
         self._setup_message = self.notice.get() or provider_problem
         if len(self._setup_message) > 92:
             self.setup_details.pack(side="right", padx=8, before=self.setup_note)
@@ -2246,6 +2342,7 @@ class Desktop(Studio):
         if busy:
             self.setup_note.configure(text="Wait for active renders before rescanning tools.")
             return
+        self._bundle_status={}
         self.go.configure(state="disabled")
         def check():
             try:

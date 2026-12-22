@@ -1,12 +1,12 @@
-# RiftDesk 1.0.1
+# RiftDesk 1.0.2
 
 **Frame interpolation with a workflow built for video editing.** Turn lower-frame-rate footage into higher-frame-rate video with local RIFE inference, precise output controls, real motion previews and a dedicated render queue.
 
-[Download v1.0.1 (Windows)](https://github.com/bruhdreamyxr-alt/riftdesk/releases/download/v1.0.1/RiftDesk-Setup.exe) | [Releases](https://github.com/bruhdreamyxr-alt/riftdesk/releases) · [First-run guide](START-HERE.md) · [What's new in 1.0](RELEASE-NOTES-1.0.0.md) · [1.0.1 legacy migration](RELEASE-NOTES-1.0.1.md) · [Security and third-party notices](THIRD-PARTY-NOTICES.md)
+[Download v1.0.2 (Windows)](https://github.com/bruhdreamyxr-alt/riftdesk/releases/download/v1.0.2/RiftDesk-Setup.exe) | [Releases](https://github.com/bruhdreamyxr-alt/riftdesk/releases) · [First-run guide](START-HERE.md) · [What's new in 1.0](RELEASE-NOTES-1.0.0.md) · [One-click setup 1.0.2](RELEASE-NOTES-1.0.2.md) · [Legacy migration](RELEASE-NOTES-1.0.1.md) · [Security and third-party notices](THIRD-PARTY-NOTICES.md)
 
 > **Release format:** the public distribution is `RiftDesk-Setup.exe`, a small native Windows launcher with the app's own files. It does not redistribute Python, FFmpeg, upstream RIFE/model binaries, VapourSynth or Microsoft runtime DLLs. The public setup requires an official installed Python and explicitly approved local dependencies. Builds are verified before launch; installer/update publication is handled by the maintainer after review. Full dependency-bundled EXEs are for private local testing only.
 
-**Upgrading from official 0.8.5?** The 1.0.1 release restores the old Check for updates path. Finish current renders, then use **Setup -> Check for updates** and confirm the migration. The legacy-only `RiftDesk.exe` bridge preserves the exact previous executable before opening the new setup. If setup is cancelled or cannot start, the updater restores 0.8.5. Private/test versions should instead use [RiftDesk-Setup.exe](https://github.com/bruhdreamyxr-alt/riftdesk/releases/download/v1.0.1/RiftDesk-Setup.exe) directly. The prior 1.0.0 release may have displayed `GitHub did not provide a unique RiftDesk.exe release`; 1.0.1 resolves discovery for official 0.8.5.
+**Upgrading from official 0.8.5?** The 1.0.1-and-later compatibility bridge restores the old Check for updates path. Finish current renders, then use **Setup -> Check for updates** and confirm the migration. The legacy-only `RiftDesk.exe` bridge preserves the exact previous executable before opening the new setup. If setup is cancelled or cannot start, the updater restores 0.8.5. Private/test versions should instead use [RiftDesk-Setup.exe](https://github.com/bruhdreamyxr-alt/riftdesk/releases/download/v1.0.2/RiftDesk-Setup.exe) directly. The prior 1.0.0 release may have displayed `GitHub did not provide a unique RiftDesk.exe release`; 1.0.1 resolves discovery for official 0.8.5.
 
 ## The workspace
 
@@ -33,20 +33,20 @@
 | RIFE 4.25 Heavy NCNN / Vulkan | Larger inference variant |
 | RIFE 4.25 Lite NCNN / Vulkan | Lighter inference variant |
 
-The five NCNN model variants are available through the pinned TNTwise provider setup. VapourSynth is optional and requires user-approved externally installed tools. Legacy RIFE 4.23/4.24, DAIN and experimental CUDA/TensorRT options are hidden. GMFSS is not included.
+The five NCNN model variants are available through the pinned TNTwise provider setup. VapourSynth is optional and can be obtained through the verified managed provider setup or approved manually. Legacy RIFE 4.23/4.24, DAIN and experimental CUDA/TensorRT options are hidden. GMFSS is not included.
 
 The release includes the three audited native helper binaries with source and license notices. Once verified, they enable optimized standard RIFE 4.26 interpolation, Adaptive anti-warp across the supported models/rates, and Smooth holds on its compatible settings. In a stripped developer/app-only build without those helpers, the app clearly identifies the classic NCNN path and disables unsupported motion switches rather than silently dropping the requested correction. No model can guarantee zero warping or perfectly reconstruct occluded detail.
 
 ## Getting started (Windows x64)
 
 1. Install **official CPython 3.14 x64 with Tcl/Tk** from [python.org](https://www.python.org/downloads/windows/) if not present. The launcher checks the installed Python executable/DLL's Authenticode trust, publisher, architecture and version and tests Tk. It does not install Python or elevate privileges.
-2. Download `RiftDesk-Setup.exe` from the official [v1.0.1 release](https://github.com/bruhdreamyxr-alt/riftdesk/releases/tag/v1.0.1). Verify its SHA-256 against the release information. Open it and choose per-user installation or portable mode. Older bundled installations are left in place.
-3. Open **Settings → Manage tools & updates**. Choose **Get media tools** for the pinned [Gyan FFmpeg 8.1.1](https://github.com/GyanD/codexffmpeg/releases/tag/8.1.1) download (about 240.5 MiB), **Get RIFE models** for the pinned [TNTwise 20250112 release](https://github.com/TNTwise/rife-ncnn-vulkan/releases/tag/20250112) selection (about 81.2 MiB), or explicitly select trusted installed FFmpeg tools. Downloads are opt-in, hash-verified, bounded and stored separately from the app cache; no system install or PATH changes.
+2. Download `RiftDesk-Setup.exe` from the official [v1.0.2 release](https://github.com/bruhdreamyxr-alt/riftdesk/releases/tag/v1.0.2). Verify its SHA-256 against the release information. Open it and choose per-user installation or portable mode. Older bundled installations are left in place.
+3. Open **Settings → Manage tools & updates**. Choose **Get everything** to acquire all missing verified components with one consent, or **Get media tools** for the pinned [Gyan FFmpeg 8.1.1](https://github.com/GyanD/codexffmpeg/releases/tag/8.1.1) download (about 240.5 MiB), **Get RIFE models** for the pinned [TNTwise 20250112 release](https://github.com/TNTwise/rife-ncnn-vulkan/releases/tag/20250112) selection (about 81.2 MiB), or explicitly select trusted installed FFmpeg tools. Get everything includes compatible managed VapourSynth (about 70.5 MiB) when its existing VC++ runtime prerequisite is met. All three total about 392.2 MiB; the consent lists storage allowance and skips already verified components. Downloads are opt-in, hash-verified, bounded and stored separately from the app cache; no system install or PATH changes.
 4. Choose **Try sample** or add an SDR video. Start with RIFE 4.26, 2x, Auto GPU and Match source. Use Compatible MP4 for everyday playback and smaller files. Check a short sample on difficult motion before starting a full render.
 
 ![First-run setup with the verified native worker and motion helpers](docs/provider-setup-1.0.png)
 
-5. Optional: install and approve a compatible [VapourSynth](https://www.vapoursynth.com/doc/installation.html) runtime, [IMWRI](https://github.com/vapoursynth/vs-imwri/releases/tag/R2), and [RIFE plugin + weights](https://github.com/styler00dollar/VapourSynth-RIFE-ncnn-Vulkan/releases/tag/r9_mod_v33). See the first-run guide for exact filenames. This external runtime may load native plugins, so only approve an installation you trust.
+5. Optional: choose **Get VapourSynth** (also included in Get everything), or manually install and approve a compatible [VapourSynth](https://www.vapoursynth.com/doc/installation.html) runtime, [IMWRI](https://github.com/vapoursynth/vs-imwri/releases/tag/R2), and [RIFE plugin + weights](https://github.com/styler00dollar/VapourSynth-RIFE-ncnn-Vulkan/releases/tag/r9_mod_v33). See the first-run guide for exact filenames. This external runtime may load native plugins, so only approve an installation you trust.
 
 A Vulkan-capable AMD, Intel or NVIDIA GPU with a current driver is required; hands-on testing has focused on AMD Radeon Graphics, not every device or codec. SDR only; outputs up to 16x source rate, 480 FPS and 60,000 frames. Raw RGB AVI and fallback temporary PNGs can require significant storage.
 
@@ -75,4 +75,4 @@ See [third-party notices](THIRD-PARTY-NOTICES.md) for exact component provenance
 
 ## Updating from official 0.8.5
 
-Use the old app's **Setup → Check for updates** to migrate once to 1.0.1. The asset `RiftDesk.exe` is an explicitly compatible migration bridge that preserves the exact verified official 0.8.5 executable before opening the real new setup. If you decline or setup cannot start, the legacy updater restores the old executable. Always use `RiftDesk-Setup.exe` for new installs and future manual updates. Unknown/private legacy versions should use the setup directly. [Migration details](RELEASE-NOTES-1.0.1.md).
+Use the old app's **Setup → Check for updates** to migrate once to the current release. The asset `RiftDesk.exe` is an explicitly compatible migration bridge that preserves the exact verified official 0.8.5 executable before opening the real new setup. If you decline or setup cannot start, the legacy updater restores the old executable. Always use `RiftDesk-Setup.exe` for new installs and future manual updates. Unknown/private legacy versions should use the setup directly. [Migration details](RELEASE-NOTES-1.0.1.md).

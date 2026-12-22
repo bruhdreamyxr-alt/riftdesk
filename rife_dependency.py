@@ -12,6 +12,9 @@ import os
 from pathlib import Path
 import stat
 import shutil
+import subprocess
+import threading
+import time
 from zipfile import ZipFile, BadZipFile
 import struct
 import tempfile
@@ -308,6 +311,7 @@ FFMPEG_NAME = "ffmpeg-8.1.1"
 FFMPEG_URL = "https://github.com/GyanD/codexffmpeg/releases/download/8.1.1/ffmpeg-8.1.1-full_build.zip"
 # Published release asset digest, independently matching the Microsoft winget manifest.
 FFMPEG_ZIP_SHA256 = "49b28c5f16addd40239a66949973458769b7056fb7752c30ac0d53389d09a552"
+FFMPEG_DOWNLOAD_BYTES = 252194496
 FFMPEG_DOWNLOAD_MAX_BYTES = 300 * 1024**2
 FFMPEG_MEMBER_SPECS = {
     "ffmpeg.exe": (227398656, "09948d4cdd0650da6ff5a87577469f2a218dc2615ae379f8f734d24c49de0f73"),
@@ -452,8 +456,11 @@ def _managed_tree_valid(root, expected_files):
             if set(items) != set(expected):
                 return False
             for name, leaf in expected.items():
-                info = items[name].stat(follow_symlinks=False)
-                if _is_reparse_stat(info) or not (stat.S_ISREG(info.st_mode) if leaf else stat.S_ISDIR(info.st_mode)):
+                # DirEntry.stat reports st_nlink=0 on Windows; a real lstat
+                # obtains the link count without following a redirected leaf.
+                info = Path(items[name].path).lstat()
+                if (_is_reparse_stat(info) or not (stat.S_ISREG(info.st_mode) if leaf else stat.S_ISDIR(info.st_mode))
+                        or leaf and getattr(info,"st_nlink",1)!=1):
                     return False
         return True
     except (ValueError, OSError):
@@ -832,6 +839,381 @@ def trust_vapoursynth(vspipe, plugin, model, home=None, *, imwri=None, allow_unv
             "vs_imwri":imwri if "vs_imwri" in entries else None}
 
 
+
+# Exact selected file inventory from verified official provider bytes and deterministic CPython 3.14.5 bytecode.
+VS_FILE_SPECS = {
+    'DLLs/_bz2.pyd': (88288, 'ef5277eb670219274e7d1e92190ddf7f4bb94d4922ca1c1a12efadfd2c4c66f6'),
+    'DLLs/_ctypes.pyd': (142560, 'fd4847b99cd504a66bdc4739f15181b562774e6736bb88775880b073276dede1'),
+    'DLLs/_lzma.pyd': (160992, '39e5bc3624a26c9f6ad2e2df412543b0bd697a1d75338b44fe99763358d6d8cb'),
+    'DLLs/_zstd.pyd': (503520, '54e6acfbc1cb27c9afea0e133cadac68b89869ff1a14eb0c678d40eb9c655347'),
+    'DLLs/libffi-8.dll': (39696, 'eff52743773eb550fcc6ce3efc37c85724502233b6b002a35496d828bd7b280a'),
+    'Lib/site-packages/vapoursynth/__init__.pyc': (2565, '386c0d3d34ff316e7d673309bfe21dd215cddf02bc1081014749e034ea3834a0'),
+    'Lib/site-packages/vapoursynth/_shell.pyc': (11536, 'b212037c5f4f0d642c54cb26b5c62ebff75132ef0aeb80bf8012968baa2eba7e'),
+    'Lib/site-packages/vapoursynth/_utils.pyc': (21192, 'c5ceafb5a76668b555664c94bcd90f624268b1d3612c079748a2cd4eb6429dea'),
+    'Lib/site-packages/vapoursynth/libvapoursynth.dll': (4109824, 'cf2c35b3e9e9eb8af6969562f8fad21cc5d17a3d12c40c3561687bf25c565e23'),
+    'Lib/site-packages/vapoursynth/libvapoursynthfilters.dll': (2966528, '3f0feac5f642ebe9e43a1ae3946cab848e523162dafb865835053554e8d9b1a3'),
+    'Lib/site-packages/vapoursynth/libvapoursynthfilters_avx2.dll': (3043840, 'ea4e6f262dd0daeee9304e5a117931f0d12bff7ce0ab3106ba9d270099ac7afd'),
+    'Lib/site-packages/vapoursynth/libvapoursynthfilters_zn4.dll': (3350016, '82cd7cf93700a6bc675f12aa007ae5f94509da4408715a545e9d0667146da5ef'),
+    'Lib/site-packages/vapoursynth/vapoursynth.pyd': (731648, '081f3b8319d9393ba72381a9ae54fb54af1fee65d3bf788e1a3c0215a8c7a19f'),
+    'Lib/site-packages/vapoursynth/vsscript.dll': (72192, 'bf61b999abcc8c537882d32017efb14a4636fea17f0abab873e748629f26d3c0'),
+    'imwri.dll': (25143808, '8970a12f7497c04d99c053f9bd2b7c1e28143fa407ccfd180ac6a1c728ea7c40'),
+    'librife_windows_x86-64.dll': (5244416, '36a25b471be88e6f915320c818022dc8657dd9beac22a8c3158bd7f4260cc410'),
+    'licenses/Python.txt': (35407, '935cf13e19f8c31b497d20b05d73623431a226b230c3599bc30fa3348979bc68'),
+    'licenses/VapourSynth-LGPL.txt': (27028, '92a759ec0febde4750821736bbde642a3b835c0604fc81bee62f9e428f86981f'),
+    'python.exe': (106208, '3adbbf2af609e206e3ca18cd55fc7c4b52f5c8bb8218dd99fd5a9e50d7a193cd'),
+    'python3.dll': (73952, 'f3d0cd260a46a9617a8b1d4d5e8703278478c22a910165bffb4e4ddf6562d93f'),
+    'python314._pth': (37, 'dc4d0da30b026150a949af9d1cf77e97f9dbdefa5decbd7358749d772723ebfa'),
+    'python314.dll': (6776544, '18310593c50ad109fc5c95db1fd5c92ecec9e1bfc66c976df9fc11dd62616d5a'),
+    'python314.zip': (4121314, 'c357999186a62eb8d88624e0487138684ea26ab236fd8fa0db589a00235b7bf3'),
+    'rife-v4.26_ensembleFalse/flownet.bin': (11360684, '94d58e30b75d7c7609cfa6f3bdad524deddd14f5f75e85c36d2f827ef5c64731'),
+    'rife-v4.26_ensembleFalse/flownet.param': (67885, '79f16c28903f93f8308f0c4c947f8c7e0c17d99a57b85473e5f298dd578d137b'),
+    'vspipe.exe': (364544, '1881bad1e05f4d7115b16a2756d29fd5b36509f3cd081b90bcc13e87832b3210'),
+}
+_VS_PY_MEMBERS = {
+    'DLLs/_bz2.pyd': '_bz2.pyd',
+    'DLLs/_ctypes.pyd': '_ctypes.pyd',
+    'DLLs/_lzma.pyd': '_lzma.pyd',
+    'DLLs/_zstd.pyd': '_zstd.pyd',
+    'DLLs/libffi-8.dll': 'libffi-8.dll',
+    'licenses/Python.txt': 'LICENSE.txt',
+    'python.exe': 'python.exe',
+    'python3.dll': 'python3.dll',
+    'python314.dll': 'python314.dll',
+    'python314.zip': 'python314.zip',
+}
+_VS_WHEEL_MEMBERS = {
+    'Lib/site-packages/vapoursynth/libvapoursynth.dll': 'vapoursynth/libvapoursynth.dll',
+    'Lib/site-packages/vapoursynth/libvapoursynthfilters.dll': 'vapoursynth/libvapoursynthfilters.dll',
+    'Lib/site-packages/vapoursynth/libvapoursynthfilters_avx2.dll': 'vapoursynth/libvapoursynthfilters_avx2.dll',
+    'Lib/site-packages/vapoursynth/libvapoursynthfilters_zn4.dll': 'vapoursynth/libvapoursynthfilters_zn4.dll',
+    'Lib/site-packages/vapoursynth/vapoursynth.pyd': 'vapoursynth/vapoursynth.pyd',
+    'Lib/site-packages/vapoursynth/vsscript.dll': 'vapoursynth/vsscript.dll',
+    'licenses/VapourSynth-LGPL.txt': 'vapoursynth-80.dist-info/licenses/COPYING.LESSER',
+    'vspipe.exe': 'vapoursynth/vspipe.exe',
+}
+_VS_SOURCE_SPECS = {
+    '__init__.py': (1677, 'ca517623ccd5c82ff4d1c4c4d9b00ee0e9ecf176fec0448911cf0e847d2055c1'),
+    '_shell.py': (8349, '36dee2a930cc54e6b90a8f9eb04f24ceddc133f6f6747604f34b869543b0af6e'),
+    '_utils.py': (16795, '4875d47fb54f58adbe2eb410c2afa0305bbcc7a3b0869aa20c8e1c9ce0ad5fcd'),
+}
+
+VS_NAME = "vapoursynth-R80-py3145"
+VS_WHEEL = "wheel/vapoursynth-80-cp312-abi3-win_amd64.whl"
+VS_WHEEL_SPEC = (23474733,"7a1475ab0709a007bc54331fd0eea44eb45e2abeb76879e12d6295ff335317dc")
+_VS_PTH = b"python314.zip\nDLLs\nLib/site-packages\n"
+VS_ASSETS = {
+    "vs-R80.zip": ("https://github.com/vapoursynth/vapoursynth/releases/download/R80/VapourSynth64-Portable-R80.zip",31533239,"5d927152d9db29d104c8960bf44d0df7777835f7741d310184bfae6fda2f4f22"),
+    "imwri-r2.7z": ("https://github.com/vapoursynth/vs-imwri/releases/download/R2/imwri-r2.7z",13658918,"83c668e97951cc59a7f35abd83a57636a6351aa07236e28309bd6ca3dea4b40c"),
+    "python-embed.zip": ("https://www.python.org/ftp/python/3.14.5/python-3.14.5-embed-amd64.zip",12048447,"ba6bd811c4eedb19195cf275770ef127e893d63701e24152606e2cb76f6d876a"),
+    "rife.dll": ("https://github.com/styler00dollar/VapourSynth-RIFE-ncnn-Vulkan/releases/download/r9_mod_v33/librife_windows_x86-64.dll",5244416,"36a25b471be88e6f915320c818022dc8657dd9beac22a8c3158bd7f4260cc410"),
+    "flownet.bin": ("https://raw.githubusercontent.com/styler00dollar/VapourSynth-RIFE-ncnn-Vulkan/r9_mod_v33/models/rife-v4.26_ensembleFalse/flownet.bin",11360684,"94d58e30b75d7c7609cfa6f3bdad524deddd14f5f75e85c36d2f827ef5c64731"),
+    "flownet.param": ("https://raw.githubusercontent.com/styler00dollar/VapourSynth-RIFE-ncnn-Vulkan/r9_mod_v33/models/rife-v4.26_ensembleFalse/flownet.param",67885,"79f16c28903f93f8308f0c4c947f8c7e0c17d99a57b85473e5f298dd578d137b"),
+}
+VS_DOWNLOAD_BYTES = sum(row[1] for row in VS_ASSETS.values())
+VS_INSTALLED_BYTES = sum(row[0] for row in VS_FILE_SPECS.values()) + 65536
+VS_DISK_BYTES = VS_DOWNLOAD_BYTES + VS_INSTALLED_BYTES + 3*1024**2
+VC_RUNTIME_GUIDE = "https://learn.microsoft.com/en-us/cpp/windows/latest-supported-vc-redist/"
+PROVIDER_GUIDES["vc_runtime"] = VC_RUNTIME_GUIDE
+PROVIDER_GUIDES["python_embed"] = "https://www.python.org/downloads/release/python-3145/"
+_VC_NAMES = ("msvcp140.dll","msvcp140_atomic_wait.dll","vcomp140.dll","vcruntime140.dll","vcruntime140_1.dll")
+_MICROSOFT_SIGNATURE_CACHE = set()
+
+
+def vapoursynth_root(home=None):
+    return _home(home) / VS_NAME
+
+
+def check_provider_space(additional_bytes, home=None):
+    if type(additional_bytes) is not int or additional_bytes < 0:
+        raise ValueError("Invalid provider space estimate.")
+    home = _safe_dir(_home(home),create=True)
+    _check_free(home,additional_bytes)
+    return home
+
+
+def _system32():
+    if os.name != "nt":
+        raise ValueError("Managed VapourSynth requires Windows x64.")
+    get_dir=ctypes.WinDLL("kernel32",use_last_error=True).GetSystemDirectoryW
+    get_dir.argtypes=[ctypes.c_wchar_p,ctypes.c_uint]
+    get_dir.restype=ctypes.c_uint
+    output=ctypes.create_unicode_buffer(32768)
+    n=get_dir(output,len(output))
+    if not 0<n<len(output):
+        raise ValueError("Could not locate the protected Windows system directory.")
+    return _safe_dir(Path(output.value))
+
+
+def _microsoft_signatures(paths):
+    """Verify protected local system binaries with Windows Authenticode.
+
+    PowerShell executes only this fixed local signature-query command; no
+    downloaded code or user-supplied command is executed. Paths are data in a
+    JSON environment variable. Recheck when protected file identities change.
+    """
+    system=_system32()
+    checked=[];keys=[]
+    for path in paths:
+        path=_safe_file(path)
+        if path.parent!=system:
+            raise ValueError("A required Microsoft system file was outside System32.")
+        info=path.stat()
+        key=(str(path),info.st_size,info.st_mtime_ns,info.st_ctime_ns)
+        if key not in _MICROSOFT_SIGNATURE_CACHE:
+            checked.append(str(path));keys.append(key)
+    if not checked:return
+    powershell=_safe_file(system/"WindowsPowerShell"/"v1.0"/"powershell.exe")
+    env=dict(os.environ)
+    env["PATH"]=str(system)
+    env["PSModulePath"]=str(system/"WindowsPowerShell"/"v1.0"/"Modules")
+    env["RIFTDESK_VERIFY_SYSTEM_FILES"]=json.dumps(checked)
+    command="$ErrorActionPreference='Stop'; foreach($p in (ConvertFrom-Json $env:RIFTDESK_VERIFY_SYSTEM_FILES)) {$s=Get-AuthenticodeSignature -LiteralPath $p; if($s.Status -ne 'Valid' -or $null -eq $s.SignerCertificate -or $s.SignerCertificate.Subject -notmatch 'O=Microsoft Corporation(?:,|$)'){exit 1}}"
+    done=subprocess.run([str(powershell),"-NoProfile","-NonInteractive","-Command",command],
+                        env=env,cwd=system,stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,timeout=30,creationflags=getattr(subprocess,"CREATE_NO_WINDOW",0))
+    if done.returncode:
+        raise ValueError("A required Microsoft system file did not have a valid Microsoft signature.")
+    _MICROSOFT_SIGNATURE_CACHE.update(keys)
+
+
+def check_vapoursynth_prerequisites(*, verify_signatures=True):
+    """Require the official installed VC runtime; never install or copy it."""
+    try:
+        system=_system32()
+        paths=[_pe64_file(system/name) for name in _VC_NAMES]
+        if verify_signatures:
+            _microsoft_signatures(paths)
+    except (ValueError,OSError,subprocess.TimeoutExpired) as exc:
+        raise ValueError("VapourSynth needs the official Microsoft Visual C++ x64 runtime. Install it from Microsoft's supported downloads page, then retry. No system software is installed automatically.") from exc
+    return system
+
+
+class _VSRedirect(HTTPRedirectHandler):
+    def __init__(self, hosts):
+        super().__init__();self.hosts=frozenset(hosts)
+    def valid(self,url):
+        parsed=urlsplit(url)
+        return (parsed.scheme=="https" and parsed.hostname in self.hosts
+                and parsed.username is None and parsed.password is None and parsed.port in (None,443))
+    def redirect_request(self,req,fp,code,msg,headers,newurl):
+        if not self.valid(newurl):
+            raise ValueError("VapourSynth dependency redirected outside its approved provider.")
+        return super().redirect_request(req,fp,code,msg,headers,newurl)
+
+
+def _download_vs_asset(name,destination,report,stop):
+    url,size,expected=VS_ASSETS[name]
+    host=urlsplit(url).hostname
+    hosts={"github.com","release-assets.githubusercontent.com"} if host=="github.com" else {host}
+    redirect=_VSRedirect(hosts)
+    request=Request(url,headers={"Accept-Encoding":"identity","User-Agent":"RiftDesk dependency setup/1.0"})
+    digest=hashlib.sha256();loaded=0
+    _check_cancel(stop)
+    try:
+        with build_opener(redirect).open(request,timeout=25) as response:
+            final=response.geturl()
+            if (not redirect.valid(final) or response.status!=200
+                    or (host=="github.com" and urlsplit(final).hostname!="release-assets.githubusercontent.com")
+                    or response.headers.get("Content-Encoding","identity")!="identity"):
+                raise ValueError("The download did not come from the approved provider.")
+            try:
+                length=int(response.headers["Content-Length"])
+            except (KeyError,TypeError,ValueError):
+                raise ValueError("The provider did not supply the pinned content length.") from None
+            if length!=size:
+                raise ValueError("The provider file size did not match the pinned asset.")
+            with destination.open("xb") as out:
+                while loaded<size:
+                    _check_cancel(stop)
+                    _check_free(destination.parent)
+                    chunk=response.read(min(1024**2,size-loaded))
+                    if not chunk:
+                        raise ValueError("Provider download ended early.")
+                    loaded+=len(chunk);out.write(chunk);digest.update(chunk);report(loaded)
+                if response.read(1):
+                    raise ValueError("Provider download exceeded its approved length.")
+    except InterruptedError:
+        raise
+    except HTTPError as exc:
+        code=exc.code;exc.close()
+        raise ValueError(f"VapourSynth provider returned HTTP {code}. Existing files were not changed.") from None
+    except (URLError,TimeoutError,OSError) as exc:
+        raise ValueError("Could not obtain the approved VapourSynth provider file.") from exc
+    if digest.hexdigest()!=expected:
+        raise ValueError("VapourSynth provider asset failed its pinned SHA-256 verification.")
+
+
+def _zip_exact(archive, member, spec):
+    """Read one exact selected member; never extract an archive tree."""
+    size,sha=spec
+    records=archive.infolist()
+    if len(records)>10000:
+        raise ValueError("Unexpected number of ZIP entries.")
+    matches=[record for record in records if record.filename.lower()==member.lower()]
+    if len(matches)!=1 or matches[0].filename!=member:
+        raise ValueError("Missing or ambiguous ZIP member.")
+    record=matches[0]
+    mode=stat.S_IFMT(record.external_attr >> 16)
+    if (record.file_size!=size or record.flag_bits&1 or record.is_dir()
+            or mode not in (0,stat.S_IFREG)):
+        raise ValueError("Invalid selected ZIP member.")
+    with archive.open(record) as stream:
+        payload=stream.read(size+1)
+    if len(payload)!=size or hashlib.sha256(payload).hexdigest()!=sha:
+        raise ValueError("Selected ZIP member did not match its pinned size and SHA-256.")
+    return payload
+
+
+def _put_vs(staging,name,payload):
+    size,sha=VS_FILE_SPECS[name]
+    if len(payload)!=size or hashlib.sha256(payload).hexdigest()!=sha:
+        raise ValueError("Selected VapourSynth file did not match its pinned identity.")
+    target=staging / name
+    target.parent.mkdir(parents=True,exist_ok=True)
+    _safe_dir(target.parent)
+    with target.open("xb") as out:
+        out.write(payload)
+
+
+def _extract_imwri(archive,stop,system):
+    # System32 bsdtar reads only the exact published x64 member to stdout.
+    # The entire 7z archive was pinned before parsing; never extract paths.
+    tar=_pe64_file(system/"tar.exe")
+    _microsoft_signatures([tar])
+    expected,sha=VS_FILE_SPECS["imwri.dll"]
+    env=dict(os.environ);env["PATH"]=str(system)
+    done=threading.Event();failed=[]
+    with subprocess.Popen([str(tar),"-xOf",str(archive),"win64/libimwri.dll"],
+                          cwd=archive.parent,env=env,stdin=subprocess.DEVNULL,stdout=subprocess.PIPE,
+                          stderr=subprocess.DEVNULL,creationflags=getattr(subprocess,"CREATE_NO_WINDOW",0)) as proc:
+        def watch():
+            deadline=time.monotonic()+60
+            while not done.wait(.1):
+                if stop() or time.monotonic()>deadline:
+                    failed.append(True)
+                    try:proc.kill()
+                    except OSError:pass
+                    return
+        thread=threading.Thread(target=watch,daemon=True);thread.start()
+        try:
+            result=bytearray()
+            while len(result)<expected:
+                _check_cancel(stop)
+                block=proc.stdout.read(min(1024**2,expected-len(result)))
+                if not block:break
+                result.extend(block)
+            extra=proc.stdout.read(1)
+            if extra or len(result)!=expected or proc.wait(timeout=10)!=0 or failed:
+                _check_cancel(stop)
+                raise ValueError("The exact IMWRI archive member could not be extracted.")
+            if hashlib.sha256(result).hexdigest()!=sha:
+                raise ValueError("The selected IMWRI DLL failed its pinned SHA-256 verification.")
+            return bytes(result)
+        finally:
+            done.set()
+            if proc.poll() is None:proc.kill()
+            thread.join(timeout=2)
+
+
+def _vs_tree_valid(root):
+    return (_managed_tree_valid(root,[*VS_FILE_SPECS,"SOURCE.json"])
+            and all(_matches_file(root/name,size,sha) for name,(size,sha) in VS_FILE_SPECS.items()))
+
+
+def _compose_vs(archives,staging,private,system,stop):
+    # Inputs are independently verified whole archives, and every selected
+    # member has its own pinned hash. No provider installer/script is run.
+    with ZipFile(archives["python-embed.zip"]) as py:
+        for name,member in _VS_PY_MEMBERS.items():
+            _check_cancel(stop)
+            _put_vs(staging,name,_zip_exact(py,member,VS_FILE_SPECS[name]))
+    _put_vs(staging,"python314._pth",_VS_PTH)
+    source=private/"wrapper-source";source.mkdir()
+    with ZipFile(archives["vs-R80.zip"]) as outer:
+        wheel=_zip_exact(outer,VS_WHEEL,VS_WHEEL_SPEC)
+        with ZipFile(io.BytesIO(wheel)) as archive:
+            for name,member in _VS_WHEEL_MEMBERS.items():
+                _check_cancel(stop)
+                _put_vs(staging,name,_zip_exact(archive,member,VS_FILE_SPECS[name]))
+            for name,spec in _VS_SOURCE_SPECS.items():
+                with (source/name).open("xb") as out:
+                    out.write(_zip_exact(archive,"vapoursynth/"+name,spec))
+    _put_vs(staging,"imwri.dll",_extract_imwri(archives["imwri-r2.7z"],stop,system))
+    for target,asset in (("librife_windows_x86-64.dll","rife.dll"),
+                         ("rife-v4.26_ensembleFalse/flownet.bin","flownet.bin"),
+                         ("rife-v4.26_ensembleFalse/flownet.param","flownet.param")):
+        _put_vs(staging,target,archives[asset].read_bytes())
+    # Compile only already-hash-verified Python wrapper source, never execute
+    # it here. Pinned official embedded interpreter; deterministic sourceless
+    # bytecode prevents runtime __pycache__ from invalidating the exact tree.
+    base_files=[name for name in VS_FILE_SPECS if not name.endswith(".pyc")]
+    if not (_managed_tree_valid(staging,base_files) and
+            all(_matches_file(staging/name,*VS_FILE_SPECS[name]) for name in base_files)):
+        raise ValueError("Unexpected files in staged VapourSynth runtime.")
+    env={key:value for key,value in os.environ.items() if not key.upper().startswith("PYTHON")}
+    env["PATH"]=os.pathsep.join((str(staging),str(system)))
+    env.pop("VAPOURSYNTH_EXTRA_PLUGIN_PATH",None);env.pop("VSSCRIPT_PATH",None)
+    env["PYTHONDONTWRITEBYTECODE"]="1"
+    code="import py_compile,sys; py_compile.compile(sys.argv[1],sys.argv[2],dfile=sys.argv[3],doraise=True,optimize=0,invalidation_mode=py_compile.PycInvalidationMode.UNCHECKED_HASH)"
+    for name,spec in _VS_SOURCE_SPECS.items():
+        _check_cancel(stop)
+        if not _matches_file(source/name,*spec):
+            raise ValueError("Verified VapourSynth wrapper source changed.")
+        relative="Lib/site-packages/vapoursynth/"+name+"c"
+        target=staging/relative
+        if _present(target):
+            raise ValueError("Unexpected file appeared in the staged provider.")
+        result=subprocess.run([str(staging/"python.exe"),"-I","-S","-B","-c",code,
+                               str(source/name),str(target),"vapoursynth/"+name],
+                              cwd=staging,env=env,stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,
+                              stderr=subprocess.DEVNULL,timeout=30,creationflags=getattr(subprocess,"CREATE_NO_WINDOW",0))
+        if result.returncode or not _matches_file(target,*VS_FILE_SPECS[relative]):
+            raise ValueError("Verified VapourSynth wrapper bytecode could not be prepared.")
+    (staging/"SOURCE.json").write_text(json.dumps({
+        "provider_assets":{name:{"url":url,"bytes":size,"sha256":sha} for name,(url,size,sha) in VS_ASSETS.items()},
+        "files":VS_FILE_SPECS,"wheel_sha256":VS_WHEEL_SPEC[1],
+        "runtime_note":"Uses installed Microsoft Visual C++ system runtime; no system installation or redistribution.",
+        "licenses":{k:v for k,v in PROVIDER_GUIDES.items() if k.startswith("vs_") or k in ("vapoursynth","python_embed","vc_runtime")},
+    },indent=2)+"\n",encoding="utf-8")
+
+
+def install_vapoursynth(home=None,progress: Progress|None=None,cancelled: Cancelled|None=None):
+    """One explicitly approved provider step; no registry/PATH/system install."""
+    _HASH_CACHE.clear()
+    report=progress or (lambda _d,_t:None)
+    stop=cancelled or (lambda:False)
+    _check_cancel(stop)
+    system=check_vapoursynth_prerequisites()
+    home=_safe_dir(_home(home),create=True)
+    dest=vapoursynth_root(home)
+    if _present(dest):
+        if _vs_tree_valid(dest):
+            report(VS_DOWNLOAD_BYTES,VS_DOWNLOAD_BYTES)
+            return dest
+        raise ValueError("Managed VapourSynth files are changed, missing or unexpected. Existing files were not overwritten.")
+    _check_free(home,VS_DISK_BYTES)
+    report(0,VS_DOWNLOAD_BYTES)
+    try:
+        with tempfile.TemporaryDirectory(prefix=".rift-provider-",dir=home) as temporary:
+            private=Path(temporary);staging=private/"verified";staging.mkdir()
+            archives={};offset=0
+            for name,(_,size,sha) in VS_ASSETS.items():
+                _check_cancel(stop)
+                target=private/name
+                _download_vs_asset(name,target,lambda loaded,start=offset:report(start+loaded,VS_DOWNLOAD_BYTES),stop)
+                archives[name]=target;offset+=size
+            _compose_vs(archives,staging,private,system,stop)
+            _check_cancel(stop)
+            if not _vs_tree_valid(staging):
+                raise ValueError("Staged VapourSynth runtime changed or contains unexpected entries.")
+            _safe_publish(staging,dest)
+    except InterruptedError:
+        raise
+    except (BadZipFile,subprocess.TimeoutExpired,OSError) as exc:
+        raise ValueError("Could not prepare the pinned VapourSynth runtime. Existing files were not overwritten.") from exc
+    return dest
+
+
 def provider_status(home=None, *, fresh=True):
     """Verified/approved local dependencies; mere PATH discovery never grants trust.
 
@@ -846,12 +1228,12 @@ def provider_status(home=None, *, fresh=True):
         "ffmpeg":None, "ffprobe":None, "ffmpeg_ready":False, "ffmpeg_verified":False,
         "ffmpeg_candidate":None,"ffprobe_candidate":None,"vspipe_candidate":None,
         "vspipe":None,"vs_plugin":None,"vs_model":None,"vs_imwri":None,"vs_ready":False,
-        "provider_error":"","rife_error":"","ffmpeg_error":"",
+        "provider_error":"","rife_error":"","ffmpeg_error":"","vs_error":"",
         "ffmpeg_external":False,"vs_external":False,"guides":dict(PROVIDER_GUIDES),
     }
     try:
         home=_home(home)
-        suite=rife_suite_root(home); ffroot=ffmpeg_root(home)
+        suite=rife_suite_root(home); ffroot=ffmpeg_root(home); vsroot=vapoursynth_root(home)
         result["rife_root"]=suite
         _safe_dir(home)
     except FileNotFoundError:
@@ -862,7 +1244,7 @@ def provider_status(home=None, *, fresh=True):
         return result
     result.update(ffmpeg_candidate=shutil.which("ffmpeg.exe"),ffprobe_candidate=shutil.which("ffprobe.exe"),vspipe_candidate=shutil.which("vspipe.exe"))
     try:
-        rife_present=_present(suite); ffmpeg_present=_present(ffroot)
+        rife_present=_present(suite); ffmpeg_present=_present(ffroot); vs_present=_present(vsroot)
     except (ValueError,OSError):
         result["provider_error"]="Could not safely inspect managed dependency folders."
         return result
@@ -877,6 +1259,18 @@ def provider_status(home=None, *, fresh=True):
                           ffmpeg_ready=True,ffmpeg_verified=True)
         else:
             result["ffmpeg_error"]="Managed FFmpeg folder contains changed, missing or unexpected files. Nothing in it will run; existing files have not been removed."
+    if vs_present:
+        if not _vs_tree_valid(vsroot):
+            result["vs_error"]="Managed VapourSynth folder contains changed, missing or unexpected files. Nothing in it will run; existing files have not been removed."
+        else:
+            try:
+                check_vapoursynth_prerequisites()
+            except ValueError as exc:
+                result["vs_error"]=str(exc)
+            else:
+                result.update(vspipe=vsroot/"vspipe.exe",vs_plugin=vsroot/"librife_windows_x86-64.dll",
+                              vs_model=vsroot/"rife-v4.26_ensembleFalse",vs_imwri=vsroot/"imwri.dll",
+                              vs_ready=True,vs_external=False)
     try:
         records=_trust_records(home)
     except (ValueError, OSError, TypeError, json.JSONDecodeError):
@@ -890,7 +1284,7 @@ def provider_status(home=None, *, fresh=True):
             verified=all(_matches_file(path,*FFMPEG_MEMBER_SPECS[path.name.lower()]) for path in paths)
             result.update(ffmpeg=paths[0],ffprobe=paths[1],ffmpeg_ready=True,ffmpeg_verified=verified,ffmpeg_external=True)
     record=records.get("vapoursynth")
-    if isinstance(record,dict) and isinstance(record.get("files"),dict):
+    if not vs_present and isinstance(record,dict) and isinstance(record.get("files"),dict):
         fields=record["files"]
         required=("vspipe","vs_plugin","vs_param","vs_weights")
         paths={k:_entry_path(fields.get(k)) for k in required}

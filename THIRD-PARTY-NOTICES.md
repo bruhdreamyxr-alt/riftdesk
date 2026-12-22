@@ -21,3 +21,7 @@ No provider download occurs automatically. When explicitly selected, the externa
 ## Audited native helper set for public 1.0
 
 When included, the public package contains exactly three locally built native helper binaries and the pinned `native-release/` source, build provenance, notices and PE import report. The audited manifest SHA-256 is `0b164cbfc5819fd455db9e3179d212d4e48a56894bd887740b96ec219c176cd1`. This set includes permissive NCNN, RIFE, glslang, Vulkan-Headers, LLVM-MinGW and MinGW runtime notices and the original/modified helper sources. It uses the installed Windows UCRT and Vulkan driver loader; no redistributable DLL or model weights are shipped. Read `native-release/PROVENANCE.md` and `native-release/manifest.json` in the verified app cache. A technical provenance/import/license review was performed, not a legal certification.
+
+### Direct managed VapourSynth setup (1.0.2)
+
+Get VapourSynth and Get everything fetch the compatible pinned portable R80 runtime, official CPython 3.14.5 x64 embed package, IMWRI R2, RIFE r9_mod_v33 plugin and matching weights directly from the provider URLs. These are separately acquired by the user and are not part of the public release executable. The managed tree is verified against an exact inventory; required Microsoft VC++ runtime files must already be installed on the system, and RiftDesk does not install or redistribute them. Provider source/license pointers are recorded with the local dependency installation.

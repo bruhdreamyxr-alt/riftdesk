@@ -430,9 +430,18 @@ def _backend_env(cwd):
     vs_dlls = cwd / "Lib" / "site-packages" / "vapoursynth"
     if (cwd / "python314._pth").is_file() and (vs_dlls / "vsscript.dll").is_file():
         env = dict(os.environ)
-        for key in ("VAPOURSYNTH_EXTRA_PLUGIN_PATH", "VSSCRIPT_PATH", "PYTHONHOME", "PYTHONPATH"):
-            env.pop(key, None)
-        env["PATH"] = os.pathsep.join(map(str, (vs_dlls, cwd, Path(os.environ["SystemRoot"]) / "System32")))
+        for key in tuple(env):
+            if key.upper().startswith("PYTHON") or key.upper() in ("VAPOURSYNTH_EXTRA_PLUGIN_PATH", "VSSCRIPT_PATH"):
+                env.pop(key, None)
+        env["PYTHONDONTWRITEBYTECODE"] = "1"
+        system = Path(os.environ["SystemRoot"]) / "System32"
+        if cwd.name == "vapoursynth-R80-py3145":
+            # Managed provider obtains the protected Windows system directory
+            # via the OS API rather than trusting inherited environment paths.
+            from rife_dependency import _system32
+            system = _system32()
+            env["SystemRoot"] = env["WINDIR"] = str(system.parent)
+        env["PATH"] = os.pathsep.join(map(str, (vs_dlls, cwd, system)))
     return env
 
 
@@ -526,18 +535,38 @@ def _vs_script(vspipe, plugin, model, source, dest, count, factor, fps, gpu, thr
     target = count * factor
     gpu_opt = f", gpu_id={gpu}" if gpu is not None else ""
     script = dest.parent / "riftdesk.vpy"
+    managed = (vspipe.parent.name == "vapoursynth-R80-py3145"
+               and plugin.parent == vspipe.parent and model.parent == vspipe.parent)
     lines = [
+        "import os, sys",
+        "sys.dont_write_bytecode = True",
+        "os.environ.pop('VAPOURSYNTH_EXTRA_PLUGIN_PATH', None)",
         "import vapoursynth as vs",
         "core = vs.core",
         "core.num_threads = 2",
         "core.max_cache_size = 256",
-        "if not hasattr(core, 'imwri'):",
-        f"    core.std.LoadPlugin(path={ascii(str(plugin.parent / 'imwri.dll'))})",
+    ]
+    if managed:
+        # R80 autoloads only its package-local plugins directory and the extra
+        # environment path. Exact managed inventory excludes the directory;
+        # the environment has been scrubbed. Reject a surprise namespace and
+        # explicitly load both pinned plugins, never substitute an autoload.
+        lines.extend([
+            "if hasattr(core, 'imwri') or hasattr(core, 'rife'):",
+            "    raise RuntimeError('Unexpected preloaded VapourSynth plugin; refusing managed render.')",
+            f"core.std.LoadPlugin(path={ascii(str(plugin.parent / 'imwri.dll'))})",
+        ])
+    else:
+        lines.extend([
+            "if not hasattr(core, 'imwri'):",
+            f"    core.std.LoadPlugin(path={ascii(str(plugin.parent / 'imwri.dll'))})",
+        ])
+    lines.extend([
         f"core.std.LoadPlugin(path={ascii(str(plugin))})",
         f"clip = core.imwri.Read({ascii(str(source / '%08d.png'))}, firstnum=1)",
         f"clip = core.std.AssumeFPS(clip, fpsnum={num}, fpsden={den})",
         "clip = core.resize.Point(clip, format=vs.RGBS)",
-    ]
+    ])
     # The bundled RIFE filter tests _SceneChangeNext on the left-hand frame.
     # FFmpeg supplies one-based indices of the first frame of the new shot.
     before_cuts = sorted(right - 2 for right in cuts if type(right) is int and 2 <= right <= count)

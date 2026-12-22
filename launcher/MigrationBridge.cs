@@ -180,14 +180,14 @@ internal static class MigrationBridge {
             if(args.Length==1&&args[0]=="--post-update") {
                 string folder=Path.GetDirectoryName(FixedPath(Self.Location));
                 string backup=FindUnique(folder,OldName,true);
-                if(Ask("RiftDesk 1.0.1 uses a separate official setup and user-approved tools. It needs official installed Python 3.14 x64 and does not automatically install providers.\n\nOpen the new verified setup and keep an exact previous 0.8.5 executable beside this launcher?\n\nYes = preserve the old version and open setup. No = cancel migration and restore the previous working app.","RiftDesk migration",MessageBoxButtons.YesNo)!=DialogResult.Yes)return 2;
+                if(Ask("RiftDesk "+BridgeInfo.Version+" uses a separate official setup and user-approved tools. It needs official installed Python 3.14 x64 and does not automatically install providers.\n\nOpen the new verified setup and keep an exact previous 0.8.5 executable beside this launcher?\n\nYes = preserve the old version and open setup. No = cancel migration and restore the previous working app.","RiftDesk migration",MessageBoxButtons.YesNo)!=DialogResult.Yes)return 2;
                 if(deadline.ElapsedMilliseconds>180000)return 2;
                 Preserve(backup);int remaining=(int)Math.Min(240000,440000-deadline.ElapsedMilliseconds);if(remaining<30000)return 2;OpenSetup(true,remaining);return 0;
             }
             if(args.Length!=0&&!(args.Length==1&&args[0]=="--portable"))return 2;
             string prior=FindUnique(Path.GetDirectoryName(FixedPath(Self.Location)),SavedName,false);
             if(prior==null) {
-                if(Ask("This is the legacy updater bridge, not the normal installer. Open the verified RiftDesk 1.0.1 Setup?","RiftDesk setup",MessageBoxButtons.YesNo)==DialogResult.Yes)OpenSetup();
+                if(Ask("This is the legacy updater bridge, not the normal installer. Open the verified RiftDesk "+BridgeInfo.Version+" Setup?","RiftDesk setup",MessageBoxButtons.YesNo)==DialogResult.Yes)OpenSetup();
                 return 0;
             }
             var choice=Ask("Yes = open the verified new RiftDesk setup or matching installed edition.\nNo = open your preserved, verified 0.8.5 copy.\nCancel = exit.\n\nClose any other RiftDesk window before opening another copy.","RiftDesk",MessageBoxButtons.YesNoCancel);

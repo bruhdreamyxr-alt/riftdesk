@@ -14,7 +14,7 @@ class MigrationTests(unittest.TestCase):
             with self.assertRaises(ValueError):verify_setup(setup,"0"*64)
             with self.assertRaises(ValueError):verify_setup(setup,digest(setup))
             with ZipFile(setup,"w") as z:
-                z.writestr("VERSION","1.0.1");z.writestr("public_setup.json",'{"version":"1.0.1","schema":1,"helpers":{}}');z.writestr("native-release/manifest.json","{}")
+                z.writestr("VERSION","1.0.2");z.writestr("public_setup.json",'{"version":"1.0.2","schema":1,"helpers":{}}');z.writestr("native-release/manifest.json","{}")
             with self.assertRaises(ValueError):verify_setup(setup,digest(setup))
     def test_normal_launch_no_migration_event_and_invalid_event_ignored(self):
         with patch.dict(os.environ,{},clear=True):self.assertIsNone(signal_migration_ready())

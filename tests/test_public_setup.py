@@ -16,7 +16,7 @@ class PublicSetupTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             files=collect_public(Path(td))
             marker=json.loads(files["public_setup.json"].read_text())
-            self.assertEqual(marker["version"],"1.0.1");self.assertEqual(marker["helpers"],{})
+            self.assertEqual(marker["version"],"1.0.2");self.assertEqual(marker["helpers"],{})
             self.assertTrue(all(not name.startswith(("bin/","runtime/","models/","Practical-RIFE/")) for name in files))
             self.assertTrue(all(Path(name).suffix not in (".exe",".dll",".pyd",".bin",".param") for name in files))
             self.assertLess(sum(p.stat().st_size for p in files.values()),MAX_PUBLIC)
@@ -46,9 +46,10 @@ class PublicSetupTests(unittest.TestCase):
                     self.assertTrue(app.provider_invalid)
                 finally:app.shutdown()
     def test_provider_download_requires_explicit_consent(self):
-        ui=Desktop.__new__(Desktop);ui.setup_window=Mock();ui.provider_operation=Mock()
-        with patch("desktop.messagebox.askyesno",return_value=False):ui.download_provider("rife");ui.download_provider("ffmpeg")
-        ui.provider_operation.assert_not_called()
+        ui=Desktop.__new__(Desktop);ui.setup_window=Mock();ui.app=SimpleNamespace(lock=threading.RLock(),jobs={},provider_state={});ui.setup_worker=None;ui.comparison=None;ui.closing=False;ui.is_importing=lambda:False
+        with patch("desktop.messagebox.askyesno",return_value=False) as consent,patch("desktop.threading.Thread") as thread:
+            ui.download_provider("rife");ui.download_provider("ffmpeg");ui.get_everything()
+        self.assertEqual(consent.call_count,3);thread.assert_not_called()
     def test_source_handle_fingerprint_mismatch_refuses_copy(self):
         with tempfile.TemporaryDirectory() as td:
             p=Path(td);source=p/"clip.mp4";source.write_bytes(b"original!");signature=fingerprint_source(source)

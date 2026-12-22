@@ -305,3 +305,96 @@ class ProviderTests(unittest.TestCase):
             signature=(str(victim),current.st_dev,current.st_ino,current.st_size,current.st_mtime_ns,current.st_ctime_ns)
             r._HASH_CACHE[signature]=specs["ffmpeg.exe"][1]
             self.assertFalse(r.provider_status(self.home)["ffmpeg_ready"])
+
+    def test_vs_provider_pins_all_direct_assets_and_disk_budget(self):
+        self.assertEqual(r.VS_DOWNLOAD_BYTES,73913589)
+        self.assertEqual(r.VS_INSTALLED_BYTES,68631760)
+        self.assertEqual(r.VS_DISK_BYTES,145691077)
+        self.assertEqual(len(r.VS_FILE_SPECS),26)
+        self.assertEqual(len(r.VS_ASSETS),6)
+        self.assertTrue(all(url.startswith("https://") and len(sha)==64 and size>0
+                            for url,size,sha in r.VS_ASSETS.values()))
+        self.assertTrue(all(not Path(n).is_absolute() and ".." not in Path(n).parts
+                            for n in r.VS_FILE_SPECS))
+        self.assertFalse(any(n.endswith(".py") or "/plugins/" in n for n in r.VS_FILE_SPECS))
+        self.assertEqual(r.FFMPEG_DOWNLOAD_BYTES,252194496)
+        with patch.object(r,"_check_free") as check:
+            home=r.check_provider_space(10,self.home)
+        self.assertEqual(home,self.home)
+        check.assert_called_once_with(self.home,10)
+
+    def test_vs_asset_pinned_length_hash_and_wrong_redirect(self):
+        payload=b"verified fixture"
+        class Response(io.BytesIO):
+            status=200
+            headers={"Content-Length":str(len(payload))}
+            def geturl(self):return "https://release-assets.githubusercontent.com/fixture"
+        url="https://github.com/test/release.zip"
+        record=(url,len(payload),hashlib.sha256(payload).hexdigest())
+        with patch.dict(r.VS_ASSETS,{"fixture.zip":record},clear=True),patch.object(r,"_check_free"),patch.object(r,"build_opener",return_value=SimpleNamespace(open=lambda *_a,**_kw:Response(payload))):
+            dest=self.root/"fixture.zip"
+            r._download_vs_asset("fixture.zip",dest,lambda *_:None,lambda:False)
+            self.assertEqual(dest.read_bytes(),payload)
+            with self.assertRaises(InterruptedError):
+                r._download_vs_asset("fixture.zip",self.root/"cancel.zip",lambda *_:None,lambda:True)
+        with patch.dict(r.VS_ASSETS,{"fixture.zip":(url,len(payload)+1,record[2])},clear=True),patch.object(r,"_check_free"),patch.object(r,"build_opener",return_value=SimpleNamespace(open=lambda *_a,**_kw:Response(payload))):
+            with self.assertRaisesRegex(ValueError,"size"):
+                r._download_vs_asset("fixture.zip",self.root/"wrong.zip",lambda *_:None,lambda:False)
+        redir=r._VSRedirect({"github.com","release-assets.githubusercontent.com"})
+        self.assertFalse(redir.valid("https://example.com/file"))
+        self.assertFalse(redir.valid("http://github.com/file"))
+
+    def test_vs_zip_selected_member_case_collision_rejected(self):
+        data=b"approved";spec=(len(data),hashlib.sha256(data).hexdigest())
+        archive=self.root/"test.zip"
+        with ZipFile(archive,"w") as z:
+            z.writestr("wheel/approved.dll",data)
+            z.writestr("../untrusted.dll",b"never used")
+        with ZipFile(archive) as z:self.assertEqual(r._zip_exact(z,"wheel/approved.dll",spec),data)
+        collision=self.root/"collision.zip"
+        with ZipFile(collision,"w") as z:
+            z.writestr("wheel/approved.dll",data)
+            z.writestr("wheel/APPROVED.dll",data)
+        with ZipFile(collision) as z:
+            with self.assertRaisesRegex(ValueError,"ambiguous"):
+                r._zip_exact(z,"wheel/approved.dll",spec)
+
+    def test_vs_atomic_mocked_install_strict_inventory_and_runtime_gate(self):
+        payloads={"vspipe.exe":pe64(b"vspipe"),"imwri.dll":pe64(b"imwri"),
+                  "librife_windows_x86-64.dll":pe64(b"rife"),
+                  "rife-v4.26_ensembleFalse/flownet.param":b"param",
+                  "rife-v4.26_ensembleFalse/flownet.bin":b"weights"}
+        specs={name:(len(data),hashlib.sha256(data).hexdigest()) for name,data in payloads.items()}
+        def fake_download(name,target,report,stop):target.write_bytes(b"mock")
+        def fake_compose(archives,staging,private,system,stop):
+            for name,data in payloads.items():
+                dest=staging/name;dest.parent.mkdir(parents=True,exist_ok=True);dest.write_bytes(data)
+            (staging/"SOURCE.json").write_text("{}")
+        with patch.dict(r.VS_FILE_SPECS,specs,clear=True),patch.object(r,"_check_free"),patch.object(r,"check_vapoursynth_prerequisites",return_value=self.root),patch.object(r,"_download_vs_asset",side_effect=fake_download),patch.object(r,"_compose_vs",side_effect=fake_compose):
+            dest=r.install_vapoursynth(self.home)
+            info=r.provider_status(self.home)
+            self.assertTrue(info["vs_ready"]);self.assertFalse(info["vs_external"])
+            self.assertEqual(info["vspipe"],dest/"vspipe.exe")
+            with patch.object(r,"check_vapoursynth_prerequisites",side_effect=ValueError("Install Microsoft runtime")):
+                info=r.provider_status(self.home)
+                self.assertFalse(info["vs_ready"]);self.assertIn("Microsoft runtime",info["vs_error"])
+            planted=dest/"evil.dll";planted.write_bytes(b"untrusted")
+            self.assertFalse(r.provider_status(self.home)["vs_ready"])
+            self.assertTrue(planted.exists())
+            with self.assertRaisesRegex(ValueError,"not overwritten"):
+                r.install_vapoursynth(self.home)
+            planted.unlink()
+            external=self.root/"hardlink";os.link(dest/"vspipe.exe",external)
+            self.assertFalse(r.provider_status(self.home)["vs_ready"])
+            self.assertTrue(external.exists())
+
+    def test_vs_cancel_no_partial_and_missing_runtime_no_download(self):
+        with patch.object(r,"check_vapoursynth_prerequisites",side_effect=ValueError("Microsoft runtime missing")),patch.object(r,"_download_vs_asset") as downloader:
+            with self.assertRaisesRegex(ValueError,"runtime missing"):
+                r.install_vapoursynth(self.home)
+            downloader.assert_not_called()
+        with patch.object(r,"check_vapoursynth_prerequisites",return_value=self.root),patch.object(r,"_check_free"),patch.object(r,"_download_vs_asset",side_effect=InterruptedError):
+            with self.assertRaises(InterruptedError):
+                r.install_vapoursynth(self.home)
+        self.assertFalse(r.vapoursynth_root(self.home).exists())
+        self.assertFalse(list(self.home.glob(".rift-provider-*")))

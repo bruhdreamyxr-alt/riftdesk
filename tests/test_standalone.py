@@ -41,10 +41,10 @@ class PortableTests(unittest.TestCase):
         from updates import _version
         root=Path(__file__).resolve().parents[1]
         version=(root/"VERSION").read_text().strip()
-        self.assertEqual(_version(version),(1,0,1))
+        self.assertEqual(_version(version),(1,0,2))
         info=assembly_info(version)
-        self.assertIn('AssemblyFileVersion("1.0.1.0")',info)
-        self.assertIn('AssemblyInformationalVersion("1.0.1")',info)
+        self.assertIn('AssemblyFileVersion("1.0.2.0")',info)
+        self.assertIn('AssemblyInformationalVersion("1.0.2")',info)
         for invalid in ('1.0','1.0.0-beta','1.0.65535','1.0.0"'):
             with self.assertRaises(ValueError):assembly_info(invalid)
         self.assertTrue({'diagnostics.py','recovery.py','storage_guard.py','RELEASE-NOTES-1.0.0.md','THIRD-PARTY-NOTICES.md'}.issubset(APP))

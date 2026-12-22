@@ -69,7 +69,7 @@ Setup checks for complete EXE updates using the pinned GitHub repository and ver
 
 See [the Vulkan build notes](../native/README.md) when changing the native worker.
 
-## 1.0.1 compatibility bridge (official 0.8.5 updater only)
+## Legacy compatibility bridge (1.0.1 and later) (official 0.8.5 updater only)
 
 Build and independently verify the actual public `RiftDesk-Setup.exe` first. Then pin its exact SHA-256 when building the legacy asset in a new output directory:
 
