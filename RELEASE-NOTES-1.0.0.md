@@ -4,6 +4,8 @@
 
 RiftDesk 1.0 is a major step forward from 0.8.5. The focus is smoother, more controllable frame interpolation, a cleaner editing workflow, and safer handling of longer or multiple renders. It remains a local Windows frame-interpolation app, not an AI upscaler yet.
 
+**Upgrading from 0.8.x?** Older bundled builds may display `GitHub did not provide a unique RiftDesk.exe release`. This is expected for the new external-tools release: finish current renders and close the old app, then download [RiftDesk-Setup.exe](https://github.com/bruhdreamyxr-alt/riftdesk/releases/download/v1.0.0/RiftDesk-Setup.exe) directly, verify the published SHA-256, and choose Install or Portable. The separate v1 installation leaves the older executable and existing media intact. Approve the first-run dependency setup once; future v1 update notices open the official releases page.
+
 ## A workspace built for motion
 
 - A redesigned, responsive interface with five distinct workspaces: **Interpolation**, **Render queue**, **Encoding**, **Settings**, and **Diagnostics**. A clean navigation rail and compact navigation on small windows put the video first. Switch with Alt+1–5 or Ctrl+Tab.

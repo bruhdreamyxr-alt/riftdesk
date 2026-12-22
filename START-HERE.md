@@ -39,6 +39,8 @@ For **Match source**, use FFmpeg with the zscale filter and libx264. The standal
 
 Start a source build with `py -B desktop.py`. These manual dependencies are for developers and legacy folder releases only. A source checkout needs 64-bit Windows, a Vulkan-capable GPU with working drivers, [Python 3.14 x64 with Tcl/Tk](https://www.python.org/downloads/windows/), and [FFmpeg plus ffprobe](https://ffmpeg.org/download.html#build-windows). It uses the FFmpeg tools on your PATH or beside each other in `bin`. No Python packages are needed for Vulkan. The RIFE 4.26 Vulkan EXE and matching model live together in `bin\vulkan426`. Radeon users do **not** need CUDA or legacy 4.6.
 
+**Upgrading from 0.8.x?** Older bundled builds may display `GitHub did not provide a unique RiftDesk.exe release`. This is expected for the new external-tools release: finish current renders and close the old app, then download [RiftDesk-Setup.exe](https://github.com/bruhdreamyxr-alt/riftdesk/releases/download/v1.0.0/RiftDesk-Setup.exe) directly, verify the published SHA-256, and choose Install or Portable. The separate v1 installation leaves the older executable and existing media intact. Approve the first-run dependency setup once; future v1 update notices open the official releases page.
+
 ## Rendering
 
 In **Interpolation**, choose an AI model, multiplier or target FPS, and motion options. The media preview and render estimate show resolution, source → target FPS, estimated frame count and duration. Choose **Start render** (Ctrl+Enter). **Encoding** contains format, Keep audio and the output folder. **Settings** contains GPU, appearance, optional Discord Rich Presence (off by default), and **Manage tools & updates**. Alt+1–4 and Ctrl+Tab switch workspaces.

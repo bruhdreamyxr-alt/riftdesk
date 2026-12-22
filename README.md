@@ -6,6 +6,8 @@
 
 > **Release format:** the public distribution is `RiftDesk-Setup.exe`, a small native Windows launcher with the app's own files. It does not redistribute Python, FFmpeg, upstream RIFE/model binaries, VapourSynth or Microsoft runtime DLLs. The public setup requires an official installed Python and explicitly approved local dependencies. Builds are verified before launch; installer/update publication is handled by the maintainer after review. Full dependency-bundled EXEs are for private local testing only.
 
+**Upgrading from 0.8.x?** Older bundled builds may display `GitHub did not provide a unique RiftDesk.exe release`. This is expected for the new external-tools release: finish current renders and close the old app, then download [RiftDesk-Setup.exe](https://github.com/bruhdreamyxr-alt/riftdesk/releases/download/v1.0.0/RiftDesk-Setup.exe) directly, verify the published SHA-256, and choose Install or Portable. The separate v1 installation leaves the older executable and existing media intact. Approve the first-run dependency setup once; future v1 update notices open the official releases page.
+
 ## The workspace
 
 ![RiftDesk 1.0 workspace before selecting a source](docs/workspace-1.0.png)
