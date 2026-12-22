@@ -68,6 +68,8 @@ class StudioLayoutTest(unittest.TestCase):
             root.update_idletasks()
             self.assertEqual(ui.inline_render_bar["value"],42)
             self.assertTrue(ui.inline_render_panel.winfo_manager())
+            self.assertGreaterEqual(ui.inline_render_panel.winfo_y(),
+                                    ui.output_dashboard.winfo_y()+ui.output_dashboard.winfo_height())
             self.assertTrue(ui.inline_render_cancel.instate(["!disabled"]))
             self.assertGreaterEqual(ui.inline_render_cancel.winfo_width(),ui.inline_render_cancel.winfo_reqwidth())
             self.assertGreater(ui.viewport.winfo_height(),100)

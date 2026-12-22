@@ -1119,7 +1119,12 @@ class Studio:
         self.go.grid(row=0, column=1, sticky="e", ipadx=10)
         action.bind("<Configure>", lambda e: self.rate_note.configure(
                     wraplength=max(95,e.width-self.go.winfo_reqwidth()-34)))
-        self.inline_render_panel = active = tk.Frame(inner, bg=PANEL)
+        # Separate live card below the complete estimate and Start render row.
+        self.inline_render_panel = self.box(parent)
+        self.inline_render_panel.grid(row=2, column=0, sticky="ew", pady=(8, 0))
+        active = tk.Frame(self.inline_render_panel, bg=PANEL)
+        active.pack(fill="x", padx=12, pady=8)
+        self.inline_render_panel.grid_remove()
         active.columnconfigure(0, weight=1)
         self.inline_render_phase = self.label(active, "", STRONG, LIVE)
         self.inline_render_phase.grid(row=0, column=0, sticky="w")
@@ -1140,11 +1145,11 @@ class Studio:
         # Hide the card entirely when idle so the source preview retains its space.
         panel = self.inline_render_panel
         if title is None:
-            panel.pack_forget()
+            panel.grid_remove()
             self.inline_render_cancel.configure(state="disabled")
             return
         if not panel.winfo_manager():
-            panel.pack(fill="x", before=self.dashboard_action, pady=(0, 8))
+            panel.grid()
         self.inline_render_phase.configure(text=title, fg=WARN if cancelling else LIVE)
         self.inline_render_detail.configure(text=detail)
         self.inline_render_bar["value"] = progress
