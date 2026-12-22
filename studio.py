@@ -1173,13 +1173,13 @@ class Studio:
         layout.columns = (left, right)
         return layout
 
-    def _card(self, parent, row, column, heading, icon, *, span=1, padding=(0, 12)):
+    def _card(self, parent, row, column, heading, icon, *, span=1, padding=(0, 12), tight=False):
         target = parent.columns[column] if hasattr(parent, "columns") else parent
         card = self.box(target)
-        card.grid(row=row, column=0, sticky="new", pady=padding)
+        card.grid(row=row, column=0, sticky="new", pady=(padding[0],min(8,padding[1])) if tight else padding)
         inside = tk.Frame(card, bg=PANEL)
-        inside.pack(fill="both", expand=True, padx=16, pady=14)
-        self.section(inside, heading, icon).pack(anchor="w", pady=(0, 10))
+        inside.pack(fill="both", expand=True, padx=16, pady=8 if tight else 14)
+        self.section(inside, heading, icon).pack(anchor="w", pady=(0, 5 if tight else 10))
         return inside
 
     def _note(self, parent, text, wrap=320):
@@ -1234,7 +1234,7 @@ class Studio:
 
     def build_preferences(self, page):
         self.settings_layout = layout = self._workspace_columns(page)
-        inner = self._card(layout, 0, 0, "Appearance", "sliders")
+        inner = self._card(layout, 0, 0, "Appearance", "sliders", tight=getattr(self,"public_setup",False))
         self.label(inner, "Color theme", STRONG).pack(anchor="w")
         self.theme_choice = tk.StringVar(inner, self.appearance["theme"])
         theme_bar = ttk.Frame(inner, style="Segments.TFrame", padding=(3, 2))
@@ -1275,7 +1275,22 @@ class Studio:
         self.appearance_status.pack(anchor="w", pady=(7, 0))
         self.choose_accent(self.appearance["accent"])
         self.appearance_status.configure(text="Changes apply immediately and are saved.")
-        devices = self._card(layout, 0, 1, "Performance", "cpu")
+        # Signed public updates have their own prominent control, independent of local tools.
+        if getattr(self,"public_setup",False):
+            updates = self._card(layout, 0, 1, "App updates", "setup",tight=True)
+            self.signed_status_label=self.label(updates,self.signed_status,SMALL,MUTED,justify="left",wraplength=245)
+            self.signed_status_label.pack(fill="x",pady=(0,6))
+            updates.bind("<Configure>",lambda e:self.signed_status_label.configure(wraplength=max(100,e.width)),add="+")
+            self.signed_progressbar=ttk.Progressbar(updates,maximum=100,style="Render.Horizontal.TProgressbar")
+            self.signed_actions=tk.Frame(updates,bg=PANEL)
+            self.signed_actions.pack(fill="x")
+            self.signed_check_button=self.button(self.signed_actions,"Check for updates",self.check_signed_release,style="Accent")
+            self.signed_check_button.pack(fill="x")
+            self.signed_update_button=self.button(self.signed_actions,"Download & update",self.signed_update_action,style="Accent")
+            self.signed_cancel_button=self.button(self.signed_actions,"Cancel download",self.cancel_signed_download,style="Soft")
+            self.signed_manual_button=self.button(self.signed_actions,"Official releases",self.official_release_page,style="Quiet")
+        right_offset=1 if getattr(self,"public_setup",False) else 0
+        devices = self._card(layout, right_offset, 1, "Performance", "cpu",tight=bool(right_offset))
         self.label(devices, "Graphics processor", STRONG).pack(anchor="w")
         if not hasattr(self, "gpu"):
             self.gpu = tk.StringVar(devices, "Auto")
@@ -1285,10 +1300,10 @@ class Studio:
         self.gpu_box.bind("<<ComboboxSelected>>", lambda _e: self.control_state())
         self._note(devices, "Use Auto for your default GPU. Changes apply to new jobs.", 225)
         # Independent columns preserve a compact view at 850x580.
-        tools = self._card(layout, 1, 0, "Tools & updates", "setup", padding=(0,0))
-        self.setup_button = self.button(tools, "Manage tools & updates", self.setup, "setup", "Soft")
+        tools = self._card(layout, 2, 1, "Local tools", "setup", padding=(0,0),tight=True) if getattr(self,"public_setup",False) else self._card(layout, 1, 0, "Tools & updates", "setup", padding=(0,0))
+        self.setup_button = self.button(tools, "Manage tools" if getattr(self,"public_setup",False) else "Manage tools & updates", self.setup, "setup", "Soft")
         self.setup_button.pack(fill="x")
-        discord = self._card(layout, 1, 1, "Discord Rich Presence", "presence", padding=(0,0))
+        discord = self._card(layout, 1, 0, "Discord Rich Presence", "presence", padding=(0,0),tight=True) if getattr(self,"public_setup",False) else self._card(layout, 1, 1, "Discord Rich Presence", "presence", padding=(0,0))
         backend=getattr(self,"presence",None)
         available=bool(backend is not None and backend.available)
         selected=bool(available and getattr(self,"presence_preference",False))
@@ -1303,6 +1318,7 @@ class Studio:
             "Shows rendering status, model and target FPS on your Discord profile. Never shares filenames or paths. Requires Discord desktop.",
             SMALL,MUTED,wraplength=245,justify="left")
         self.presence_privacy_note.pack(fill="x",pady=(6,5))
+        discord.bind("<Configure>",lambda e:self.presence_privacy_note.configure(wraplength=max(100,e.width)),add="+")
         self.presence_status=self.label(discord,
             "Off" if available else "Unavailable — app identity not configured.",
             SMALL,MUTED,wraplength=245,justify="left")

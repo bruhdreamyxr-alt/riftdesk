@@ -16,7 +16,7 @@ Optional **audit-approved native helpers** must be the exact three pinned files,
 py -3.14 -B launcher/build_public.py C:\Build\dist\RiftDesk-Setup.exe --native-helpers C:\Approved\bin --native-notices C:\Approved
 ~~~
 
-Use an unused output filename. `--launcher-self-test` checks extraction; `--smoke-ui` uses the approved installed Python and checks app startup, without installer registration, provider downloads, Discord or update checks. Dependency-backed rendering tests must use separately verified local provider roots. The public installer is manual-update only via the official release page, not a replacement asset for older bundled automatic updaters.
+Use an unused output filename. `--launcher-self-test` checks extraction; `--smoke-ui` uses the approved installed Python and checks app startup, without installer registration, provider downloads, Discord or update checks. Dependency-backed rendering tests must use separately verified local provider roots. The public installer supports separately signed application updates from 1.0.3; it is still not a replacement asset for older bundled automatic updaters.
 
 ## Private local test bundle (not for public distribution)
 
@@ -65,7 +65,7 @@ Compare the first run separately from the median of the five warm runs. These ti
 
 ## Updates
 
-Setup checks for complete EXE updates using the pinned GitHub repository and verifies the GitHub asset digest. A private release needs an authenticated GitHub CLI. The old source-only updater remains available for compatible source trees. Older folder builds have a fixed allowlist that omits new modules, so migrate those installations with the standalone EXE.
+Public 1.0.3+ verifies the release manifest signature using the pinned RSA public key in source, then verifies the exact Setup EXE and rechecks it before explicit launch. Use the maintainer-only `sign_release.ps1` with the named nonexportable Windows CNG signing key to produce the signed manifest and signature for the official Setup EXE. The signing private key is never part of the repository/payload. Loss or rotation of that key requires a new manual trusted installation to establish the replacement key. Public users need neither the signing key nor GitHub CLI. Legacy private update code remains gated behind explicit private-test configuration. The 0.8.5 compatibility bridge is separate from the signed public update flow.
 
 See [the Vulkan build notes](../native/README.md) when changing the native worker.
 
@@ -78,4 +78,4 @@ $hash = (Get-FileHash C:\Build\dist\RiftDesk-Setup.exe -Algorithm SHA256).Hash
 py -3.14 -B launcher/build_migration.py C:\Build\dist\RiftDesk-Setup.exe C:\Build\dist\RiftDesk.exe --setup-sha $hash
 ~~~
 
-The bridge's appended ZIP carries only `VERSION` for 0.8.5 updater compatibility; the actual setup bytes are a pinned compiled resource. `--smoke-ui` verifies them resource-only and requires no Python. `--post-update` is specifically for the legacy updater: it checks the one exact official 0.8.5 backup, preserves that executable under a unique filename, requests explicit migration consent and invokes setup with the bounded `--legacy-migration` readiness handshake. Any failure or declined setup returns nonzero, prompting the old updater's rollback. The future manual update path remains `RiftDesk-Setup.exe`; never rename or alias the compatibility bridge as the general installer.
+The bridge's appended ZIP carries only `VERSION` for 0.8.5 updater compatibility; the actual setup bytes are a pinned compiled resource. `--smoke-ui` verifies them resource-only and requires no Python. `--post-update` is specifically for the legacy updater: it checks the one exact official 0.8.5 backup, preserves that executable under a unique filename, requests explicit migration consent and invokes setup with the bounded `--legacy-migration` readiness handshake. Any failure or declined setup returns nonzero, prompting the old updater's rollback. The manual fallback path remains `RiftDesk-Setup.exe`; never rename or alias the compatibility bridge as the general installer.

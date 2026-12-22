@@ -26,7 +26,7 @@ from tkinter import filedialog, messagebox, ttk
 
 from notifications import WindowsNotifications, configure_windows_identity
 from diagnostics import Diagnostics, classify_error
-from recovery import fingerprint_source, source_matches, record_options, SAMPLE_BYTES
+from recovery import fingerprint_source, source_matches, record_options, record_from_job, SAMPLE_BYTES
 from storage_guard import estimate_storage, check_space, check_free_floor, human_bytes, StorageError
 from provider_workflow import make_plan,run_plan
 try:
@@ -368,6 +368,16 @@ class Desktop(Studio):
         self._notified_release = set()
         self._auto_update_after = None
         self._auto_update_running = False
+        from updates import app_version
+        self.signed_current=app_version(ROOT)
+        self.signed_status=f"Version {self.signed_current} • Ready to check"
+        self._signed_state="idle"
+        self._signed_offer=None
+        self._signed_path=None
+        self._signed_worker=None
+        self._signed_stop=threading.Event()
+        self._signed_handoff=None
+        self._signed_progress=0
         self.stop_import = threading.Event()
         self.importer = None
         self.import_job = None
@@ -1662,11 +1672,150 @@ class Desktop(Studio):
             body = f'{len(done)} videos are ready in your output folder.'
         self.notifications.notify("Interpolation complete", body, key="job:"+":".join(sorted(j["id"] for j in done)))
 
+    def signed_controls(self):
+        if not getattr(self,"public_setup",False) or not hasattr(self,"signed_check_button"):return
+        self.signed_status_label.configure(text=self.signed_status)
+        state=self._signed_state
+        self.signed_check_button.pack_forget()
+        self.signed_update_button.pack_forget()
+        self.signed_cancel_button.pack_forget()
+        self.signed_manual_button.pack_forget()
+        self.signed_progressbar.pack_forget()
+        if state=="downloading":
+            self.signed_progressbar.configure(value=self._signed_progress)
+            self.signed_progressbar.pack(fill="x",before=self.signed_actions,pady=(0,7))
+            self.signed_cancel_button.pack(fill="x")
+        elif state in {"offered","staged"}:
+            self.signed_update_button.configure(text="Download & update" if state=="offered" else "Open verified setup")
+            self.signed_update_button.pack(fill="x")
+            self.signed_check_button.configure(text="Check again",state="normal")
+            self.signed_check_button.pack(fill="x",pady=(4,0))
+        else:
+            self.signed_check_button.pack(fill="x")
+            self.signed_check_button.configure(text="Checking…" if state=="checking" else "Verifying…" if state=="verifying" else "Check for updates",
+              state="disabled" if self._signed_worker or self.closing else "normal")
+            if state=="manual":self.signed_manual_button.pack(fill="x",pady=(4,0))
+
+    def check_signed_release(self):
+        if self.closing or self._signed_worker:return
+        previous=(self._signed_offer,self._signed_path)
+        self._signed_offer=self._signed_path=None
+        self._signed_state="checking";self.signed_status=f"Version {self.signed_current} • Checking…"
+        def worker():
+            try:
+                from signed_updates import check_signed_update,discard_verified_update
+                if all(previous):
+                    with suppress(Exception):discard_verified_update(*previous)
+                release=check_signed_update(self.signed_current)
+                self.events.put(("signed_result",("offer",release)))
+            except Exception:
+                self.events.put(("signed_result",("manual","Could not verify a signed release. Check again or review the official releases page.")))
+        self._signed_worker=threading.Thread(target=worker,daemon=True,name="RiftDesk signed release check")
+        self.signed_controls();self._signed_worker.start()
+
+    def signed_update_action(self):
+        if self.closing or self._signed_worker or not self._signed_offer:return
+        release=self._signed_offer
+        if self._signed_state=="offered":
+            if not messagebox.askyesno("Download signed RiftDesk update?",f"Download RiftDesk {release.version} ({release.size/1024**2:.1f} MiB)?\n\nThe app verifies the signed release and installer. You will choose whether to open setup afterward. Your current version, videos and tools will remain unchanged.",parent=self.root,default=messagebox.NO):return
+            self._signed_stop.clear();self._signed_state="downloading";self._signed_progress=0
+            self.signed_status=f"Downloading {release.version}…"
+            def worker():
+                try:
+                    from signed_updates import download_verified_update,discard_verified_update
+                    def progress(done,total):
+                        self.events.put(("signed_progress",100*done/max(1,total)))
+                    path=download_verified_update(release,progress=progress,cancelled=self._signed_stop.is_set)
+                    if self._signed_stop.is_set():
+                        with suppress(Exception):discard_verified_update(release,path)
+                        raise InterruptedError()
+                    self.events.put(("signed_result",("staged",path)))
+                except InterruptedError:self.events.put(("signed_result",("cancelled",None)))
+                except Exception:self.events.put(("signed_result",("manual","Download or signature verification failed. Nothing was installed.")))
+            self._signed_worker=threading.Thread(target=worker,daemon=True,name="RiftDesk signed download")
+            self.signed_controls();self._signed_worker.start()
+        elif self._signed_state=="staged":
+            issue=self.signed_queue_issue()
+            if issue:
+                self.signed_status=issue;self.signed_controls();return
+            if not messagebox.askyesno("Open verified RiftDesk setup?",f"Close RiftDesk and open the verified {release.version} setup?\n\nAny paused recoverable queue will be saved. In setup, choose Install or Portable. If cancelled or startup fails, reopen your previous app.",parent=self.root,default=messagebox.NO):return
+            self._signed_state="verifying";self.signed_status="Rechecking verified setup…"
+            def worker():
+                try:
+                    from signed_updates import verify_staged_update
+                    path=verify_staged_update(release,self._signed_path)
+                    self.events.put(("signed_result",("handoff",path)))
+                except Exception:self.events.put(("signed_result",("manual","The saved installer could not be reverified. Nothing was installed.")))
+            self._signed_worker=threading.Thread(target=worker,daemon=True,name="RiftDesk signed handoff verification")
+            self.signed_controls();self._signed_worker.start()
+
+    def cancel_signed_download(self):
+        if self._signed_state=="downloading":
+            self._signed_stop.set()
+            self.signed_status="Cancelling download…"
+            self.signed_status_label.configure(text=self.signed_status)
+            self.signed_cancel_button.configure(state="disabled")
+
+    def signed_queue_issue(self):
+        if self.setup_worker or self.is_importing() or self.comparison:return "Finish imports, previews or tool setup before updating."
+        app=self.app
+        with app.lock:
+            jobs=[j for j in app.jobs.values() if j.status not in TERMINAL]
+            pending=set(j.id for j in app.ready.snapshot())
+            if any(j.status!="queued" or j.id not in pending for j in jobs):
+                return "Let the current render finish before opening setup."
+            if jobs and not app.ready.paused:
+                return "Pause waiting renders in Render queue before updating."
+            if jobs and (not app.recovery or app.recovery_warning or any(not record_from_job(j,j.destination or app.output) for j in jobs)):
+                return "Queue recovery is unavailable. Finish the waiting renders before updating."
+            # A corrupt or busy journal must never be overwritten by an update.
+            if app.recovery_warning:return "Resolve the queue recovery warning before updating."
+            if app.recovery:
+                try:app.persist_recovery(required=True)
+                except Exception:return "Could not save the render queue. Nothing was closed."
+        return ""
+
+    def signed_result(self,data):
+        state,value=data
+        self._signed_worker=None
+        self.signed_cancel_button.configure(state="normal")
+        if state=="staged" and (self.closing or self._signed_stop.is_set()):
+            if not self.closing:
+                from signed_updates import discard_verified_update
+                release=self._signed_offer
+                threading.Thread(target=lambda:discard_verified_update(release,value),daemon=True,name="Discard cancelled update").start()
+            else:self._signed_path=value  # shutdown owns cleanup
+            state="cancelled"
+        if self.closing:return
+        if state=="offer":
+            self._signed_offer=value
+            self._signed_state="offered" if value else "idle"
+            self.signed_status=f"Version {self.signed_current} • {value.version} available (signature verified)" if value else f"Version {self.signed_current} • You're up to date."
+            if value:self._notify_update_available(value)
+        elif state=="staged":
+            self._signed_path=value;self._signed_state="staged"
+            self.signed_status=f"RiftDesk {self._signed_offer.version} verified. Ready to open setup."
+        elif state=="cancelled":
+            self._signed_state="offered"
+            self.signed_status="Download cancelled. Current version unchanged."
+        elif state=="manual":
+            self._signed_offer=self._signed_path=None;self._signed_state="manual"
+            self.signed_status=value
+        elif state=="handoff":
+            issue=self.signed_queue_issue()
+            if issue:
+                self._signed_state="staged";self.signed_status=issue
+            else:
+                self._signed_handoff=(self._signed_offer,value)
+                self.signed_status="Closing safely to open verified setup…"
+                self.close()
+        self.signed_controls()
+
     def _notify_update_available(self, release):
         if self.closing or release is None or release.version in self._notified_release:
             return
         self._notified_release.add(release.version)
-        self.notifications.notify("New RiftDesk update", f'RiftDesk {release.version} is available. Open Settings → Manage tools & updates to review.', key="update:"+release.version)
+        self.notifications.notify("New RiftDesk update", f'RiftDesk {release.version} is available. Open Settings to review the update.', key="update:"+release.version)
 
     def _schedule_update_check(self, delay=6*60*60*1000):
         if not self.closing:
@@ -1683,7 +1832,10 @@ class Desktop(Studio):
         def worker():
             try:
                 helper = import_module(self.update_helper)
-                release = helper.check_for_update(ROOT,asset_name="RiftDesk-Setup.exe") if getattr(self,"public_setup",False) else helper.check_for_update(ROOT)
+                if getattr(self,"public_setup",False):
+                    from signed_updates import check_signed_update
+                    release=check_signed_update(self.signed_current)
+                else:release=helper.check_for_update(ROOT)
             except Exception:
                 release = None  # Offline or unavailable release metadata is not a notification.
             self.events.put(("auto_update", release))
@@ -1929,16 +2081,30 @@ class Desktop(Studio):
                     self.notice.set("File import stopped.")
                 elif queued:
                     self.notice.set(f"Queue · {queued} remaining")
+            elif kind == "signed_progress":
+                if self._signed_state=="downloading" and not self._signed_stop.is_set():
+                    self._signed_progress=max(self._signed_progress,min(100,data))
+                    self.signed_progressbar.configure(value=self._signed_progress)
+                    self.signed_status=f"Downloading update… {self._signed_progress:.0f}%"
+                    self.signed_status_label.configure(text=self.signed_status)
+            elif kind == "signed_result":
+                self.signed_result(data)
             elif kind == "auto_update":
                 self._auto_update_running = False
                 if not self.closing:
                     self._notify_update_available(data)
+                    if self.public_setup and data and self._signed_state=="idle" and not self._signed_worker:
+                        self._signed_offer=data;self._signed_state="offered"
+                        self.signed_status=f"Version {self.signed_current} • {data.version} available (signature verified)"
+                        self.signed_controls()
                     self._schedule_update_check()
             elif kind == "shutdown":
                 if self.comparison:
                     self.events.put(("shutdown", None))
                     break
                 self.notifications.dispose()
+                if data:
+                    messagebox.showerror("RiftDesk update",data,parent=self.root)
                 self.root.destroy()
                 return
             elif kind == "provider_bundle_progress":
@@ -2460,7 +2626,7 @@ class Desktop(Studio):
         with app.lock:
             busy = (any(j.status not in TERMINAL for j in app.jobs.values()) or self.is_importing()
                     or self.installing or (self.comparison and self.comparison.worker))
-        if busy and not messagebox.askyesno("Exit RiftDesk?",
+        if busy and not getattr(self,"_signed_handoff",None) and not messagebox.askyesno("Exit RiftDesk?",
                                             "Save unfinished queue and close? Active renders restart from the beginning next time." if app.recovery and not app.recovery_warning else "Cancel active work and close? Queue recovery is unavailable.",
                                             parent=self.root, icon="warning"):
             return
@@ -2478,6 +2644,7 @@ class Desktop(Studio):
             self.comparison.close()
         self.stop_import.set()
         self.stop_setup.set()
+        self._signed_stop.set()
         self.preview_cancel.set()
         self.poster_cancel.set()
         self.control_state()
@@ -2495,8 +2662,26 @@ class Desktop(Studio):
             worker = self.setup_worker
             if worker:
                 worker.join(timeout=None if self.standalone and self.update_operation == "stage" else 5)
+            signed_worker=self._signed_worker
+            if signed_worker:signed_worker.join(timeout=20)
+            # The worker may have returned a complete staged file just before
+            # close/cancel. Only the backend may discard its own verified stage.
+            if not self._signed_handoff and self._signed_offer and self._signed_path:
+                with suppress(Exception):
+                    from signed_updates import discard_verified_update
+                    discard_verified_update(self._signed_offer,self._signed_path)
             app.shutdown()
-            self.events.put(("shutdown", None))
+            error=None
+            if self._signed_handoff:
+                try:
+                    from signed_updates import verified_launch_guard
+                    release,path=self._signed_handoff
+                    # Keep a no-write/no-delete handle until direct process creation.
+                    with verified_launch_guard(release,path) as checked:
+                        subprocess.Popen([str(checked),"--signed-update"],cwd=str(checked.parent),shell=False)
+                except Exception:
+                    error="Could not open the verified setup. Your previous app was not replaced. Reopen RiftDesk to try again."
+            self.events.put(("shutdown",error))
         threading.Thread(target=finish, daemon=True, name="RiftDesk shutdown").start()
 
 

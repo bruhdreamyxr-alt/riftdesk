@@ -78,7 +78,57 @@ internal static class Standalone
         }
     }
 
-    static void Install(string version) {
+    static Version StrictVersion(string text) {
+        if(!System.Text.RegularExpressions.Regex.IsMatch(text,@"^(0|[1-9][0-9]{0,5})\.(0|[1-9][0-9]{0,5})\.(0|[1-9][0-9]{0,5})$"))
+            throw new InvalidDataException("Invalid installed app version.");
+        return new Version(text);
+    }
+
+    // Read only the local public launcher VERSION entry; never load its code.
+    // A malformed/foreign existing launcher is never overwritten by an in-app update.
+    static bool MayReplaceVersion(string installedPath,string incoming) {
+        NoLinks(installedPath);
+        Version requested=StrictVersion(incoming);
+        if(!File.Exists(installedPath))return true;
+        using(var input=new FileStream(installedPath,FileMode.Open,FileAccess.Read,FileShare.Read)) {
+            if(input.Length<1 || input.Length>64L*1024*1024)throw new InvalidDataException("Existing installed launcher cannot be validated.");
+            using(var archive=new ZipArchive(input,ZipArchiveMode.Read)) {
+                ZipArchiveEntry entry=null;
+                int count=0;
+                foreach(var item in archive.Entries) {
+                    if(++count>512)throw new InvalidDataException("Existing launcher inventory is too large.");
+                    if(item.FullName=="VERSION") {
+                        if(entry!=null)throw new InvalidDataException("Duplicate installed VERSION.");
+                        entry=item;
+                    }
+                }
+                if(entry==null || entry.Length<1 || entry.Length>32)throw new InvalidDataException("Existing installed VERSION missing.");
+                byte[] bytes=new byte[(int)entry.Length];
+                using(var stream=entry.Open()) {
+                    int n=0;
+                    while(n<bytes.Length) {int got=stream.Read(bytes,n,bytes.Length-n);if(got==0)throw new InvalidDataException("Incomplete VERSION.");n+=got;}
+                    if(stream.ReadByte()!=-1)throw new InvalidDataException("Invalid VERSION length.");
+                }
+                Version old=StrictVersion(Encoding.ASCII.GetString(bytes).Trim());
+                if(requested<old)throw new IOException("A newer RiftDesk is already installed. It was not replaced.");
+                return requested>old; // Equal version is a no-op.
+            }
+        }
+    }
+
+    static void Install(string version,bool signedUpdate=false) {
+        using(var guard=new Mutex(false,@"Local\RiftDesk-Install-External-Tools")) {
+            bool owned=false;
+            try {
+                try {owned=guard.WaitOne(TimeSpan.FromMinutes(1));}catch(AbandonedMutexException){owned=true;}
+                if(!owned)throw new IOException("Another RiftDesk installation is in progress.");
+                if(signedUpdate && !MayReplaceVersion(Installed,version))return;
+                InstallCore(version,signedUpdate);
+            } finally {if(owned)guard.ReleaseMutex();}
+        }
+    }
+
+    static void InstallCore(string version,bool signedUpdate) {
         NoLinks(Installed);
         Directory.CreateDirectory(Path.GetDirectoryName(Installed));
         string tmp = Installed + "." + Guid.NewGuid().ToString("N");
@@ -88,6 +138,8 @@ internal static class Standalone
             File.Copy(Self.Location, tmp);
             using (var input = File.OpenRead(Self.Location))
                 if (!Matches(tmp, input.Length, Hash(input))) throw new IOException("Incomplete installer copy.");
+            // Recheck inside the installation mutex immediately before replacing.
+            if(signedUpdate && !MayReplaceVersion(Installed,version))return;
             if (File.Exists(Installed)) File.Replace(tmp, Installed, backup);
             else File.Move(tmp, Installed);
             copied = true;
@@ -99,7 +151,12 @@ internal static class Standalone
             }
             throw;
         } finally { File.Delete(tmp); }
-        if (File.Exists(backup)) File.Delete(backup);
+        if (File.Exists(backup)) {
+            // A retained previous launcher is safe; cleanup failure must not
+            // misreport a committed, successfully started signed update.
+            if(signedUpdate) {try{File.Delete(backup);}catch(IOException){}catch(UnauthorizedAccessException){}}
+            else File.Delete(backup);
+        }
     }
 
     static void Uninstall(string root) {
@@ -589,10 +646,12 @@ internal static class Standalone
 #endif
         bool postUpdate = Array.IndexOf(args, "--post-update") >= 0;
 #if PUBLIC_SETUP
-        bool migration = Array.IndexOf(args, "--legacy-migration") >= 0;
-        args = Array.FindAll(args, a => a != "--legacy-migration");
+        bool signedUpdate = Array.IndexOf(args, "--signed-update") >= 0;
+        bool migration = Array.IndexOf(args, "--legacy-migration") >= 0 || signedUpdate;
+        args = Array.FindAll(args, a => a != "--legacy-migration" && a != "--signed-update");
 #else
         bool migration = false;
+        bool signedUpdate = false;
 #endif
         args = Array.FindAll(args, a => a != "--portable" && a != "--post-update");
         bool verify = args.Length > 0 && args[0] == "--verify-bundle";
@@ -641,6 +700,13 @@ internal static class Standalone
                 if (choice != DialogResult.Yes && choice != DialogResult.No) return migration ? 2 : 0;
                 install = choice == DialogResult.Yes;
             }
+            if(signedUpdate && install) {
+                // Refuse a stale signed offer before opening the new UI, and again at commit.
+                using(var archive=new ZipArchive(File.OpenRead(Self.Location),ZipArchiveMode.Read)) {
+                    using(var reader=new StreamReader(archive.GetEntry("VERSION").Open()))
+                        MayReplaceVersion(Installed,reader.ReadToEnd().Trim());
+                }
+            }
             if (check) PrepareFiles(root,build,true,false,false,null);
             if (Array.IndexOf(args,"--launcher-self-test") >= 0) return 0;
             string runtime = Path.Combine(root, "runtime");
@@ -682,11 +748,18 @@ internal static class Standalone
                 using(var ready=new EventWaitHandle(false,EventResetMode.ManualReset,name,out created)) {
                     if(!created)return 2;
                     start.EnvironmentVariables["RIFTDESK_MIGRATION_READY_EVENT"]=name;
-                    using(var child=PrepareAndOpen(root,build,install,false,start)) {
+                    // Signed updates verify startup before replacing the installed launcher.
+                    using(var child=PrepareAndOpen(root,build,install&&!signedUpdate,false,start)) {
                         if(child==null)return 2;
                         var wait=Stopwatch.StartNew();
                         while(wait.ElapsedMilliseconds<30000) {
-                            if(ready.WaitOne(100))return 0;
+                            if(ready.WaitOne(100)) {
+                                if(signedUpdate && install) {
+                                    try { Install(File.ReadAllText(Path.Combine(root,"VERSION")).Trim(),true); }
+                                    catch { try {child.Kill();child.WaitForExit(5000);}catch{} throw; }
+                                }
+                                return 0;
+                            }
                             if(child.HasExited)return 2;
                         }
                         try {child.Kill();child.WaitForExit(5000);}catch{}

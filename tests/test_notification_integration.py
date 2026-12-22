@@ -31,7 +31,7 @@ class NotificationIntegrationTests(unittest.TestCase):
         ui=self.make_desktop();ui._notify_completed([{"id":"a","status":"done","output":"1.avi"},{"id":"b","status":"done","output":"2.avi"}]);ui.notifications.notify.assert_called_once_with("Interpolation complete","2 videos are ready in your output folder.",key="job:a:b")
 
     def test_update_dedup_and_no_download(self):
-        ui=self.make_desktop();release=SimpleNamespace(version="0.8.7");ui._notify_update_available(None);ui._notify_update_available(release);ui._notify_update_available(release);ui.notifications.notify.assert_called_once_with("New RiftDesk update","RiftDesk 0.8.7 is available. Open Settings → Manage tools & updates to review.",key="update:0.8.7")
+        ui=self.make_desktop();release=SimpleNamespace(version="0.8.7");ui._notify_update_available(None);ui._notify_update_available(release);ui._notify_update_available(release);ui.notifications.notify.assert_called_once_with("New RiftDesk update","RiftDesk 0.8.7 is available. Open Settings to review the update.",key="update:0.8.7")
         helper=Mock();helper.check_for_update.return_value=release
         with patch("desktop.import_module",return_value=helper),patch("desktop.threading.Thread",side_effect=lambda target,**kw:SimpleNamespace(start=target)):
             ui._automatic_update_check()
