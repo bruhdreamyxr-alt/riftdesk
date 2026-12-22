@@ -157,6 +157,26 @@ internal static class MigrationBridge {
         }
 #endif
     }
+    // A normal shortcut can point to the old migration bridge. Only the
+    // exact installed Setup embedded in this bridge may be opened without a prompt.
+    static bool TryLaunchInstalled() {
+        string installed=Path.Combine(Local,"Programs","RiftDesk External","RiftDesk.exe");
+        try {
+            installed=FixedPath(installed);
+            if((File.GetAttributes(installed)&(FileAttributes.Directory|FileAttributes.ReparsePoint))!=0)return false;
+            using(var verified=new FileStream(installed,FileMode.Open,FileAccess.Read,FileShare.Read,262144,FileOptions.SequentialScan)) {
+                if(verified.Length!=BridgeInfo.SetupSize||Hash(verified)!=BridgeInfo.SetupHash)return false;
+                var start=new ProcessStartInfo(installed){UseShellExecute=false,WorkingDirectory=Path.GetDirectoryName(installed)};
+#if BRIDGE_TEST
+                start.Arguments="--smoke-ui";
+                using(var child=Process.Start(start))return child!=null&&child.WaitForExit(45000)&&child.ExitCode==0;
+#else
+                using(var child=Process.Start(start))return child!=null;
+#endif
+            }
+        } catch(IOException){return false;}catch(UnauthorizedAccessException){return false;}
+          catch(System.ComponentModel.Win32Exception){return false;}
+    }
     static DialogResult Ask(string text,string title,MessageBoxButtons buttons) {
 #if BRIDGE_TEST
         string choice=Environment.GetEnvironmentVariable("RIFTDESK_BRIDGE_TEST_CHOICE");
@@ -185,6 +205,7 @@ internal static class MigrationBridge {
                 Preserve(backup);int remaining=(int)Math.Min(240000,440000-deadline.ElapsedMilliseconds);if(remaining<30000)return 2;OpenSetup(true,remaining);return 0;
             }
             if(args.Length!=0&&!(args.Length==1&&args[0]=="--portable"))return 2;
+            if(args.Length==0&&TryLaunchInstalled())return 0;
             string prior=FindUnique(Path.GetDirectoryName(FixedPath(Self.Location)),SavedName,false);
             if(prior==null) {
                 if(Ask("This is the legacy updater bridge, not the normal installer. Open the verified RiftDesk "+BridgeInfo.Version+" Setup?","RiftDesk setup",MessageBoxButtons.YesNo)==DialogResult.Yes)OpenSetup();

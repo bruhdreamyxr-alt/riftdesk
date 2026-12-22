@@ -35,7 +35,7 @@ CORE = frozenset((
     "diagnostics.py", "recovery.py", "storage_guard.py", "provider_workflow.py", "signed_updates.py", "release-signing-public.json", "anti_warp.py", "live_preview.py", "presence.py", "discord_presence.json",
 ))
 APP_FILES = CORE | {"README.md", "START-HERE.md", "CUDA-SETUP.md", "index.html",
-                    "Samples/RiftDesk Demo 12fps.mp4", "RELEASE-NOTES-1.0.0.md", "RELEASE-NOTES-1.0.1.md", "RELEASE-NOTES-1.0.2.md", "RELEASE-NOTES-1.0.3.md", "THIRD-PARTY-NOTICES.md"}
+                    "Samples/RiftDesk Demo 12fps.mp4", "RELEASE-NOTES-1.0.0.md", "RELEASE-NOTES-1.0.1.md", "RELEASE-NOTES-1.0.2.md", "RELEASE-NOTES-1.0.3.md", "RELEASE-NOTES-1.0.4.md", "THIRD-PARTY-NOTICES.md"}
 PIN = "updates.json"
 DIRS = frozenset(("Samples", "bin", "bin/vulkan426", "models"))
 ROOTS = ("RiftDesk/", "RiftDesk-Desktop/", "RiftDesk-Windows/")

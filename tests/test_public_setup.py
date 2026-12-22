@@ -16,7 +16,7 @@ class PublicSetupTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             files=collect_public(Path(td))
             marker=json.loads(files["public_setup.json"].read_text())
-            self.assertEqual(marker["version"],"1.0.3");self.assertEqual(marker["helpers"],{})
+            self.assertEqual(marker["version"],"1.0.4");self.assertEqual(marker["helpers"],{})
             self.assertTrue(all(not name.startswith(("bin/","runtime/","models/","Practical-RIFE/")) for name in files))
             self.assertTrue(all(Path(name).suffix not in (".exe",".dll",".pyd",".bin",".param") for name in files))
             self.assertLess(sum(p.stat().st_size for p in files.values()),MAX_PUBLIC)

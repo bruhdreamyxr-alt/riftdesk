@@ -22,7 +22,7 @@ internal static class Standalone
 #if PUBLIC_SETUP
     const string UninstallKey = @"Software\Microsoft\Windows\CurrentVersion\Uninstall\RiftDeskExternal";
     const string InstallFolder = @"Programs\RiftDesk External";
-    const string AppDisplay = "RiftDesk (external tools)";
+    const string AppDisplay = "RiftDesk";
     const string CacheFolder = "PublicBuilds";
 #else
     const string UninstallKey = @"Software\Microsoft\Windows\CurrentVersion\Uninstall\RiftDesk";
@@ -56,6 +56,7 @@ internal static class Standalone
     }
 
     static void Register(string version) {
+#if !PUBLIC_SETUP
         NoLinks(Shortcut);
         Directory.CreateDirectory(Path.GetDirectoryName(Shortcut));
         var shell = Activator.CreateInstance(Type.GetTypeFromProgID("WScript.Shell", true));
@@ -67,6 +68,7 @@ internal static class Standalone
         type.InvokeMember("WorkingDirectory", BindingFlags.SetProperty, null, link,
             new object[] { Path.GetDirectoryName(Installed) });
         type.InvokeMember("Save", BindingFlags.InvokeMethod, null, link, null);
+#endif
         using (var key = Registry.CurrentUser.CreateSubKey(UninstallKey)) {
             key.SetValue("DisplayName", AppDisplay);
             key.SetValue("DisplayVersion", version);
@@ -76,7 +78,170 @@ internal static class Standalone
             key.SetValue("NoModify", 1);
             key.SetValue("NoRepair", 1);
         }
+#if PUBLIC_SETUP
+        RepairLegacyShortcuts();
+#endif
     }
+
+#if PUBLIC_SETUP
+    const long MaxShortcutBytes=256L*1024;
+    static object ShortcutObject(object shell,string path) {
+        return shell.GetType().InvokeMember("CreateShortcut",BindingFlags.InvokeMethod,null,shell,new object[]{path});
+    }
+    static string LinkProperty(object link,string name) {
+        return Convert.ToString(link.GetType().InvokeMember(name,BindingFlags.GetProperty,null,link,null));
+    }
+    static void SetLinkProperty(object link,string name,string value) {
+        link.GetType().InvokeMember(name,BindingFlags.SetProperty,null,link,new object[]{value});
+    }
+    static void ReleaseCom(object obj) {if(obj!=null&&Marshal.IsComObject(obj))try{Marshal.FinalReleaseComObject(obj);}catch(COMException){}}
+    static bool ExactLegacyLink(object shell,string path,string expected) {
+        object link=null;
+        try {
+            link=ShortcutObject(shell,path);
+            return String.Equals(LinkProperty(link,"TargetPath"),expected,StringComparison.OrdinalIgnoreCase)
+                && String.IsNullOrEmpty(LinkProperty(link,"Arguments"));
+        } finally {ReleaseCom(link);}
+    }
+    static bool RegularLink(string path) {
+        NoLinks(path);
+        if(!File.Exists(path))return false;
+        var info=new FileInfo(path);
+        return (info.Attributes&(FileAttributes.Directory|FileAttributes.ReparsePoint))==0
+            && info.Length>0 && info.Length<=MaxShortcutBytes;
+    }
+    // Only callers below supply the two fixed legacy names. Keep an untouched
+    // backup outside the Start menu/TaskBar and replace only the original link.
+    static bool RepairLegacyShortcut(string path,string legacy,string target,string backupFolder) {
+        object shell=null,link=null;
+        string stage=null;bool ownStage=false;
+        try {
+            NoLinks(legacy);NoLinks(target);
+            if(!RegularLink(path)||!File.Exists(target))return false;
+            if((File.GetAttributes(target)&(FileAttributes.Directory|FileAttributes.ReparsePoint))!=0)return false;
+            shell=Activator.CreateInstance(Type.GetTypeFromProgID("WScript.Shell",true));
+            if(!ExactLegacyLink(shell,path,legacy))return false;
+            long size;string hash;
+            using(var original=new FileStream(path,FileMode.Open,FileAccess.Read,FileShare.Read)) {
+                size=original.Length;if(size<1||size>MaxShortcutBytes)return false;
+                hash=Hash(original);
+            }
+            NoLinks(backupFolder);Directory.CreateDirectory(backupFolder);NoLinks(backupFolder);
+            string token=Guid.NewGuid().ToString("N");
+            string backup=Path.Combine(backupFolder,"RiftDesk-legacy-"+token+".lnk.backup");
+            stage=Path.Combine(Path.GetDirectoryName(path),".rift-shortcut-"+token+".lnk");
+            NoLinks(backup);NoLinks(stage);
+            // Exclusive copies preserve exact original bytes and metadata.
+            File.Copy(path,backup,false);
+            if(!Matches(backup,size,hash))return false;
+            File.Copy(backup,stage,false);ownStage=true;
+            if(!RegularLink(stage)||!Matches(stage,size,hash)||!ExactLegacyLink(shell,stage,legacy))return false;
+            link=ShortcutObject(shell,stage);
+            SetLinkProperty(link,"TargetPath",target);
+            SetLinkProperty(link,"IconLocation",target+",0");
+            SetLinkProperty(link,"WorkingDirectory",Path.GetDirectoryName(target));
+            link.GetType().InvokeMember("Save",BindingFlags.InvokeMethod,null,link,null);
+            ReleaseCom(link);link=null;
+            if(!RegularLink(stage)||!ExactLegacyLink(shell,stage,target))return false;
+            if(!RegularLink(path)||!Matches(path,size,hash)||!ExactLegacyLink(shell,path,legacy))return false;
+            // Same-folder stage makes File.Replace atomic on the link's volume.
+            File.Replace(stage,path,null);ownStage=false;
+            return true;
+        } catch(IOException){return false;}catch(UnauthorizedAccessException){return false;}
+          catch(COMException){return false;}catch(TargetInvocationException){return false;}
+        finally {
+            ReleaseCom(link);ReleaseCom(shell);
+            if(ownStage)try {if(RegularLink(stage))File.Delete(stage);}catch{}
+        }
+    }
+    static bool ExactCurrentShortcut(string path,string target) {
+        object shell=null;
+        try {
+            if(!RegularLink(path))return false;
+            shell=Activator.CreateInstance(Type.GetTypeFromProgID("WScript.Shell",true));
+            return ExactLegacyLink(shell,path,target);
+        }catch(Exception){return false;}finally{ReleaseCom(shell);}
+    }
+    // New shortcuts use an exclusive same-directory temporary, then a no-replace
+    // atomic move. If the canonical name is occupied by anything else, leave it.
+    static bool EnsureDirectShortcut(string path,string target) {
+        object shell=null,link=null;string stage=null;bool own=false;
+        try {
+            NoLinks(path);NoLinks(target);
+            if(File.Exists(path))return ExactCurrentShortcut(path,target);
+            string folder=Path.GetDirectoryName(path);
+            NoLinks(folder);Directory.CreateDirectory(folder);NoLinks(folder);
+            stage=Path.Combine(folder,".rift-shortcut-"+Guid.NewGuid().ToString("N")+".lnk");
+            NoLinks(stage);
+            // Claim a new file exclusively before WScript accesses its path.
+            using(var temp=new FileStream(stage,FileMode.CreateNew,FileAccess.Write,FileShare.None)){own=true;}
+            shell=Activator.CreateInstance(Type.GetTypeFromProgID("WScript.Shell",true));
+            link=ShortcutObject(shell,stage);
+            SetLinkProperty(link,"TargetPath",target);
+            SetLinkProperty(link,"Arguments","");
+            SetLinkProperty(link,"IconLocation",target+",0");
+            SetLinkProperty(link,"WorkingDirectory",Path.GetDirectoryName(target));
+            link.GetType().InvokeMember("Save",BindingFlags.InvokeMethod,null,link,null);
+            ReleaseCom(link);link=null;
+            if(!RegularLink(stage)||!ExactLegacyLink(shell,stage,target))return false;
+            NoLinks(path);
+            File.Move(stage,path);own=false;return true;
+        }catch(Exception){return false;}finally{
+            ReleaseCom(link);ReleaseCom(shell);
+            if(own)try{NoLinks(stage);if(File.Exists(stage))File.Delete(stage);}catch{}
+        }
+    }
+    // Duplicate Start link cleanup is conditional on the exact current target
+    // and no arguments. Archive an independent backup before removal.
+    static bool ArchiveDuplicateShortcut(string path,string target,string backupFolder) {
+        try {
+            if(!ExactCurrentShortcut(path,target))return false;
+            long size;string hash;
+            using(var original=new FileStream(path,FileMode.Open,FileAccess.Read,FileShare.Read)) {
+                size=original.Length;if(size<1||size>MaxShortcutBytes)return false;hash=Hash(original);
+            }
+            NoLinks(backupFolder);Directory.CreateDirectory(backupFolder);NoLinks(backupFolder);
+            string backup=Path.Combine(backupFolder,"RiftDesk-duplicate-"+Guid.NewGuid().ToString("N")+".lnk.backup");
+            NoLinks(backup);File.Copy(path,backup,false);
+            if(!Matches(backup,size,hash)||!ExactCurrentShortcut(path,target)||!Matches(path,size,hash))return false;
+            File.Delete(path);return true;
+        }catch(Exception){return false;}
+    }
+    static void RemoveOwnStartShortcuts() {
+        // Uninstall never deletes someone else's custom link under the plain name.
+        try {
+            string programs=Environment.GetFolderPath(Environment.SpecialFolder.Programs);
+            if(String.IsNullOrEmpty(programs)||!Path.IsPathRooted(programs))return;
+            foreach(string name in new[]{"RiftDesk.lnk","RiftDesk (external tools).lnk"}) {
+                string path=Path.Combine(programs,name);
+                if(ExactCurrentShortcut(path,Installed))File.Delete(path);
+            }
+        }catch(Exception){}
+    }
+    static void RepairLegacyShortcuts() {
+        // Best effort only after explicit install and successful registration.
+        try {
+            string programs=Environment.GetFolderPath(Environment.SpecialFolder.Programs);
+            string roaming=Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData);
+            if(String.IsNullOrEmpty(programs)||String.IsNullOrEmpty(roaming)||!Path.IsPathRooted(programs)||!Path.IsPathRooted(roaming))return;
+            string legacy=Path.Combine(Local,"Programs","RiftDesk","RiftDesk.exe");
+            string backups=Path.Combine(Local,"RiftDesk","ShortcutBackups");
+            string start=Path.Combine(programs,"RiftDesk.lnk");
+            string pinned=Path.Combine(roaming,@"Microsoft\Internet Explorer\Quick Launch\User Pinned\TaskBar\RiftDesk.lnk");
+            NoLinks(Installed);
+            using(var target=new FileStream(Installed,FileMode.Open,FileAccess.Read,FileShare.Read))
+            using(var source=new FileStream(Self.Location,FileMode.Open,FileAccess.Read,FileShare.Read)) {
+                if(target.Length!=source.Length||Hash(target)!=Hash(source))return;
+                string duplicate=Path.Combine(programs,"RiftDesk (external tools).lnk");
+                RepairLegacyShortcut(start,legacy,Installed,backups);
+                if(EnsureDirectShortcut(start,Installed))
+                    ArchiveDuplicateShortcut(duplicate,Installed,backups);
+                else EnsureDirectShortcut(duplicate,Installed);
+                RepairLegacyShortcut(pinned,legacy,Installed,backups);
+            }
+        }catch(Exception){} // Unsafe/unavailable links remain untouched; install is already complete.
+    }
+#endif
 
     static Version StrictVersion(string text) {
         if(!System.Text.RegularExpressions.Regex.IsMatch(text,@"^(0|[1-9][0-9]{0,5})\.(0|[1-9][0-9]{0,5})\.(0|[1-9][0-9]{0,5})$"))
@@ -147,7 +312,13 @@ internal static class Standalone
         } catch {
             if (copied) {
                 if (File.Exists(backup)) File.Replace(backup, Installed, null);
-                else { File.Delete(Installed); File.Delete(Shortcut); Registry.CurrentUser.DeleteSubKey(UninstallKey, false); }
+                else {
+                    File.Delete(Installed);
+#if !PUBLIC_SETUP
+                    File.Delete(Shortcut);
+#endif
+                    Registry.CurrentUser.DeleteSubKey(UninstallKey, false);
+                }
             }
             throw;
         } finally { File.Delete(tmp); }
@@ -161,7 +332,9 @@ internal static class Standalone
 
     static void Uninstall(string root) {
         NoLinks(Installed);
+#if !PUBLIC_SETUP
         NoLinks(Shortcut);
+#endif
         NoLinks(root);
         if (MessageBox.Show("Remove RiftDesk and this version's bundled files?\n\n" +
                 "Close RiftDesk first. Your videos, settings and separately installed tools will be kept.",
@@ -197,7 +370,11 @@ internal static class Standalone
             "-NoProfile -NonInteractive -WindowStyle Hidden -Command " + Quote(command)) {
             WorkingDirectory = Environment.SystemDirectory, UseShellExecute = false, CreateNoWindow = true
         };
+#if PUBLIC_SETUP
+        RemoveOwnStartShortcuts();
+#else
         File.Delete(Shortcut);
+#endif
         using (Process.Start(cleanup)) { }
     }
     [ThreadStatic] static byte[] hashBuffer;

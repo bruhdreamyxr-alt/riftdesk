@@ -69,6 +69,10 @@ Public 1.0.3+ verifies the release manifest signature using the pinned RSA publi
 
 See [the Vulkan build notes](../native/README.md) when changing the native worker.
 
+## Shortcut migration (1.0.4)
+
+Once the user chooses Install/Replace and public registration succeeds, setup checks only the fixed current-user legacy RiftDesk Start and pinned TaskBar shortcut names. Exact old-target links with no arguments are copied to unique backups and atomically redirected to the installed external-tools launcher. The installed app and canonical Start shortcut are named RiftDesk; exact duplicate external-tools Start links are archived only once the plain shortcut is safe. Unknown, customized or unsafe links are left intact. The matching bridge can open the byte-identical installed setup directly; other versions still require explicit confirmation.
+
 ## Legacy compatibility bridge (1.0.1 and later) (official 0.8.5 updater only)
 
 Build and independently verify the actual public `RiftDesk-Setup.exe` first. Then pin its exact SHA-256 when building the legacy asset in a new output directory:
