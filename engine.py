@@ -534,7 +534,7 @@ def _vs_script(vspipe, plugin, model, source, dest, count, factor, fps, gpu, thr
     num, den = fps.numerator, fps.denominator
     target = count * factor
     gpu_opt = f", gpu_id={gpu}" if gpu is not None else ""
-    script = dest.parent / "riftdesk.vpy"
+    script = dest.parent / ("riftdesk-raw.vpy" if raw else "riftdesk-files.vpy")
     managed = (vspipe.parent.name == "vapoursynth-R80-py3145"
                and plugin.parent == vspipe.parent and model.parent == vspipe.parent)
     lines = [
@@ -594,8 +594,8 @@ def _vs_script(vspipe, plugin, model, source, dest, count, factor, fps, gpu, thr
 
 
 def interpolate_vs(vspipe, plugin, model, source, dest, count, factor, fps, gpu, threads,
-                   progress, cancelled, timeout=7200):
+                   progress, cancelled, timeout=7200, *, cuts=frozenset()):
     args, cwd, dest, dims, target = _vs_script(vspipe, plugin, model, source, dest, count,
-                                             factor, fps, gpu, threads, cancelled)
+                                             factor, fps, gpu, threads, cancelled, cuts=cuts)
     return _run_backend(args, cwd,
                         dest, dims, target, progress, cancelled, timeout, "RIFE VapourSynth")

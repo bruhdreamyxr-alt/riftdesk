@@ -85,6 +85,64 @@ internal static class Standalone
 
 #if PUBLIC_SETUP
     const long MaxShortcutBytes=256L*1024;
+    const string DesktopAppId="RiftDesk.Desktop";
+    // WScript can set the target but not the Windows application identity.
+    // Use the documented shell-link property store on our exclusively staged link.
+    [StructLayout(LayoutKind.Sequential, Pack=4)]
+    struct PropertyKey { public Guid Format; public uint Id; }
+    [StructLayout(LayoutKind.Explicit, Size=24)]
+    struct PropVariant {
+        [FieldOffset(0)] public ushort Type;
+        [FieldOffset(8)] public IntPtr String;
+    }
+    [ComImport, Guid("886D8EEB-8CF2-4446-8D02-CDBA1DBDCF99"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    interface IPropertyStore {
+        [PreserveSig] int GetCount(out uint count);
+        [PreserveSig] int GetAt(uint index, out PropertyKey key);
+        [PreserveSig] int GetValue(ref PropertyKey key, out PropVariant value);
+        [PreserveSig] int SetValue(ref PropertyKey key, ref PropVariant value);
+        [PreserveSig] int Commit();
+    }
+    [DllImport("ole32.dll")] static extern int PropVariantClear(ref PropVariant value);
+    [DllImport("shell32.dll", CharSet=CharSet.Unicode)]
+    static extern void SHChangeNotify(int eventId,uint flags,string item1,IntPtr item2);
+    static PropertyKey AppIdKey() {
+        return new PropertyKey{Format=new Guid("9F4C2855-9F79-4B39-A8D0-E1D42DE1D5F3"),Id=5};
+    }
+    static string ReadShortcutIdentity(string path) {
+        object obj=null;PropVariant value=new PropVariant();
+        try {
+            obj=Activator.CreateInstance(Type.GetTypeFromCLSID(new Guid("00021401-0000-0000-C000-000000000046"),true));
+            var file=(System.Runtime.InteropServices.ComTypes.IPersistFile)obj;
+            file.Load(path,0);
+            var key=AppIdKey();Marshal.ThrowExceptionForHR(((IPropertyStore)obj).GetValue(ref key,out value));
+            return value.Type==31 ? Marshal.PtrToStringUni(value.String) : value.Type==0 ? "" : null;
+        } finally {PropVariantClear(ref value);ReleaseCom(obj);}
+    }
+    static void SetShortcutIdentity(string path) {
+        object obj=null;PropVariant value=new PropVariant();
+        try {
+            obj=Activator.CreateInstance(Type.GetTypeFromCLSID(new Guid("00021401-0000-0000-C000-000000000046"),true));
+            var file=(System.Runtime.InteropServices.ComTypes.IPersistFile)obj;
+            file.Load(path,2);
+            var store=(IPropertyStore)obj;var key=AppIdKey();
+            value.Type=31;value.String=Marshal.StringToCoTaskMemUni(DesktopAppId);
+            Marshal.ThrowExceptionForHR(store.SetValue(ref key,ref value));
+            Marshal.ThrowExceptionForHR(store.Commit());
+            file.Save(path,true);
+        } finally {PropVariantClear(ref value);ReleaseCom(obj);}
+    }
+    static bool RepairCurrentIdentity(string path,string target,string backups) {
+        try {
+            if(!ExactCurrentShortcut(path,target))return false;
+            string identity=ReadShortcutIdentity(path);
+            if(identity==DesktopAppId)return true;
+            // Never overwrite an explicitly different user-assigned app ID.
+            if(identity!="")return false;
+            return RepairLegacyShortcut(path,target,target,backups);
+        }catch(Exception){return false;}
+    }
+
     static object ShortcutObject(object shell,string path) {
         return shell.GetType().InvokeMember("CreateShortcut",BindingFlags.InvokeMethod,null,shell,new object[]{path});
     }
@@ -142,10 +200,13 @@ internal static class Standalone
             SetLinkProperty(link,"WorkingDirectory",Path.GetDirectoryName(target));
             link.GetType().InvokeMember("Save",BindingFlags.InvokeMethod,null,link,null);
             ReleaseCom(link);link=null;
-            if(!RegularLink(stage)||!ExactLegacyLink(shell,stage,target))return false;
+            SetShortcutIdentity(stage);
+            if(!RegularLink(stage)||!ExactLegacyLink(shell,stage,target)
+                ||ReadShortcutIdentity(stage)!=DesktopAppId)return false;
             if(!RegularLink(path)||!Matches(path,size,hash)||!ExactLegacyLink(shell,path,legacy))return false;
             // Same-folder stage makes File.Replace atomic on the link's volume.
             File.Replace(stage,path,null);ownStage=false;
+            SHChangeNotify(0x2000,0x5,path,IntPtr.Zero);
             return true;
         } catch(IOException){return false;}catch(UnauthorizedAccessException){return false;}
           catch(COMException){return false;}catch(TargetInvocationException){return false;}
@@ -183,9 +244,11 @@ internal static class Standalone
             SetLinkProperty(link,"WorkingDirectory",Path.GetDirectoryName(target));
             link.GetType().InvokeMember("Save",BindingFlags.InvokeMethod,null,link,null);
             ReleaseCom(link);link=null;
-            if(!RegularLink(stage)||!ExactLegacyLink(shell,stage,target))return false;
+            SetShortcutIdentity(stage);
+            if(!RegularLink(stage)||!ExactLegacyLink(shell,stage,target)
+                ||ReadShortcutIdentity(stage)!=DesktopAppId)return false;
             NoLinks(path);
-            File.Move(stage,path);own=false;return true;
+            File.Move(stage,path);own=false;SHChangeNotify(0x2,0x5,path,IntPtr.Zero);return true;
         }catch(Exception){return false;}finally{
             ReleaseCom(link);ReleaseCom(shell);
             if(own)try{NoLinks(stage);if(File.Exists(stage))File.Delete(stage);}catch{}
@@ -238,6 +301,9 @@ internal static class Standalone
                     ArchiveDuplicateShortcut(duplicate,Installed,backups);
                 else EnsureDirectShortcut(duplicate,Installed);
                 RepairLegacyShortcut(pinned,legacy,Installed,backups);
+                RepairCurrentIdentity(start,Installed,backups);
+                RepairCurrentIdentity(pinned,Installed,backups);
+                RepairCurrentIdentity(duplicate,Installed,backups);
             }
         }catch(Exception){} // Unsafe/unavailable links remain untouched; install is already complete.
     }

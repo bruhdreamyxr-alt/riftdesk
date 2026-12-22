@@ -18,7 +18,7 @@ else:
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent
-APP = ("RiftDesk.pyw", "VERSION", "README.md", "START-HERE.md", "CUDA-SETUP.md", "RELEASE-NOTES-1.0.0.md", "RELEASE-NOTES-1.0.1.md", "RELEASE-NOTES-1.0.2.md", "RELEASE-NOTES-1.0.3.md", "RELEASE-NOTES-1.0.4.md", "THIRD-PARTY-NOTICES.md",
+APP = ("RiftDesk.pyw", "VERSION", "README.md", "START-HERE.md", "CUDA-SETUP.md", "RELEASE-NOTES-1.0.0.md", "RELEASE-NOTES-1.0.1.md", "RELEASE-NOTES-1.0.2.md", "RELEASE-NOTES-1.0.3.md", "RELEASE-NOTES-1.0.4.md", "RELEASE-NOTES-1.0.5.md", "THIRD-PARTY-NOTICES.md",
        "app.py", "desktop.py", "studio.py", "diagnostics.py", "recovery.py", "storage_guard.py", "launcher/RiftDesk.ico", "launcher/RiftDesk.png", "engine.py", "latest.py", "pipeline.py", "rife_dependency.py", "provider_workflow.py",
        "installed_updates.py", "signed_updates.py", "release-signing-public.json", "notifications.py", "presence.py", "discord_presence.json", "anti_warp.py", "live_preview.py", "nvidia_rife.py", "vulkan_profile.py", "vulkan_stream.py", "vs_stream.py",
        "updates.py", "updates.json", "Samples/RiftDesk Demo 12fps.mp4")

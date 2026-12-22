@@ -23,10 +23,10 @@ import time
 from urllib.parse import parse_qs, quote, urlsplit
 import webbrowser
 
-from engine import interpolate, vulkan_threads, _frame_header, _regular
+from engine import interpolate, interpolate_vs, vulkan_threads, _frame_header, _regular
 from latest import interpolate_latest, usable, unavailable_reason, tensorrt_unavailable_reason
 from vulkan_stream import VulkanWorker, WorkerFailure
-from vs_stream import vapoursynth_stream
+from vs_stream import vapoursynth_stream, VapourSynthStreamFailure
 from recovery import RecoveryJournal, RecoveryError, record_from_job
 from storage_guard import StorageError, estimate_storage, check_space, check_free_floor, MIN_FREE
 from pipeline import (FACTORS, MAX_OUTPUT_FPS, MAX_OUTPUT_FRAMES, probe, decode,
@@ -730,6 +730,10 @@ class App:
                                                 processed, stop, timeout=7200, quality=job.quality,
                                                 backend="tensorrt" if job.model_key == "v426trt" else "cuda",
                                                 on_warning=warning)
+                elif job.model_key == "rifevs":
+                    actual = interpolate_vs(self.vspipe, self.vs_plugin, self.vs_model, decoded, rendered,
+                                            n, job.factor, fps, job.gpu, threads, processed, stop_render,
+                                            timeout=7200, cuts=cuts)
                 elif job.model_key == "dain":
                     dain_threads = threads.split(":")
                     dain_threads[1] = "1"
@@ -762,7 +766,7 @@ class App:
             cadence_active = bool(job.cadence and job.protect_cuts and native and count in (2*n, 4*n)
                                   and final_fps == (count//n)*fps and not info.get("hdr"))
             if job.anti_warp:
-                from anti_warp import AdaptiveAntiWarp, png_rgb_frames
+                from anti_warp import AdaptiveAntiWarp, AntiWarpFrameError, png_rgb_frames
                 from pipeline import RawFrameStream
                 guard = AdaptiveAntiWarp(width, height, min(16, max(2, count // n)))
                 if not guard.timed:
@@ -777,8 +781,13 @@ class App:
                     source = png_rgb_frames(self.ffmpeg, decoded, width*height*3, n, interrupted)
                     predicted = (render_stream.factory(finished) if render_stream is not None else
                                  png_rgb_frames(self.ffmpeg, rendered, width*height*3, count, interrupted))
-                    yield from guard.grid_frames(predicted, source, n, count, holds,
-                        planar=render_stream is not None and render_stream.pixel_format == "gbrp")
+                    try:
+                        yield from guard.grid_frames(predicted, source, n, count, holds,
+                            planar=render_stream is not None and render_stream.pixel_format == "gbrp")
+                    except (AntiWarpFrameError, MemoryError) as exc:
+                        if render_stream is None or interrupted():
+                            raise
+                        raise WorkerFailure("Anti-warp streaming interrupted. Retrying with numbered frames; anti-warp stays enabled.") from exc
                 return RawFrameStream(frames, width, height, count)
 
             if getattr(self,"public_setup",False):self.validate_public_tools(job.model_key)
@@ -802,13 +811,15 @@ class App:
                 try:
                     encode(self.ffmpeg, job.input, rendered, target, info, job.factor, job.quality,
                            count, lambda _: None, stop)
-                except WorkerFailure as exc:
+                except (WorkerFailure, VapourSynthStreamFailure) as exc:
                     if stop():
                         raise InterruptedError
                     warning(exc)
                     info.pop("stream", None)
                     self.change(job, overlap=overlap, scratchEstimateBytes=scratch_estimate,
-                                vulkanThreads=threads)
+                                vulkanThreads=threads, status="interpolating", frames=0, processingFps=None,
+                                eta=None, progress=16, message="Retrying with numbered frames"
+                                + (" and anti-warp" if guard is not None else ""))
                     raw = None
                 else:
                     stage_done("interpolate_and_encode", phase_started)

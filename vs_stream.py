@@ -9,6 +9,10 @@ from engine import _backend_env, _check_cancel, _MAX_PAUSE, _stop, _vs_script
 from pipeline import RawFrameStream
 
 
+class VapourSynthStreamFailure(RuntimeError):
+    """A streaming VSPipe failure may be retried using numbered files."""
+
+
 def vapoursynth_stream(vspipe, plugin, model, source, dest, count, factor, fps, gpu, threads,
                        progress, cancelled, timeout=7200, *, cuts=frozenset()):
     """Prepare one script, reusable if FFmpeg retries with a software encoder."""
@@ -35,7 +39,7 @@ def _read_frames(args, cwd, size, target, progress, cancelled, timeout, finished
                                 stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                                 creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
     except OSError:
-        raise RuntimeError("VSPipe failed to start. Verify its executable and runtime files.") from None
+        raise VapourSynthStreamFailure("VSPipe failed to start. Verify its executable and runtime files.") from None
 
     def watch():
         # An encoder failure or cancellation must interrupt a blocked pipe read,
@@ -80,7 +84,7 @@ def _read_frames(args, cwd, size, target, progress, cancelled, timeout, finished
             if failures:
                 raise failures[0]
             if not finished.is_set():
-                raise RuntimeError("VapourSynth failed or returned incomplete frames. Check the model and Vulkan driver.")
+                raise VapourSynthStreamFailure("VapourSynth failed or returned incomplete frames. Check the model and Vulkan driver.")
         finally:
             done.set()
             watchdog.join()

@@ -7,6 +7,10 @@ from itertools import chain
 from pathlib import Path
 
 
+class AntiWarpFrameError(ValueError):
+    """A corrected stream lost frame data; no partial render may publish."""
+
+
 def _local_repair():
     path = Path(__file__).resolve().parent / "bin/vulkan426/rift-anti-warp.dll"
     if not path.is_file():
@@ -125,10 +129,10 @@ def png_rgb_frames(ffmpeg, folder, size, count, cancelled):
                     raise InterruptedError
                 rgb = proc.stdout.read(size)
                 if len(rgb) != size:
-                    raise ValueError("Anti-warp could not decode a complete RGB frame.")
+                    raise AntiWarpFrameError("Anti-warp could not decode a complete RGB frame.")
                 yield rgb
             if proc.wait(timeout=15):
-                raise ValueError("Anti-warp RGB decoder failed.")
+                raise AntiWarpFrameError("Anti-warp RGB decoder failed.")
         finally:
             if proc.poll() is None:
                 proc.kill()
@@ -138,7 +142,7 @@ def png_rgb_frames(ffmpeg, folder, size, count, cancelled):
 
 def planar_rgb(frame, pixels):
     if len(frame) != pixels * 3:
-        raise ValueError("Incomplete planar RGB frame.")
+        raise AntiWarpFrameError("Incomplete planar RGB frame.")
     result = bytearray(len(frame))
     result[0::3], result[1::3], result[2::3] = frame[2*pixels:], frame[:pixels], frame[pixels:2*pixels]
     return result
@@ -238,6 +242,12 @@ class AdaptiveAntiWarp:
         interval = -1
         pending = []
         steps = []
+        def read_original():
+            frame = next(source, None)
+            if frame is None or len(frame) != pixels * 3:
+                raise AntiWarpFrameError("Anti-warp source ended early or returned incomplete frames.")
+            return bytes(frame)
+
         def flush():
             nonlocal pending, steps
             outputs = self._timed_interval(left, pending, right, steps, count)
@@ -247,23 +257,23 @@ class AdaptiveAntiWarp:
             for index in range(count):
                 frame = next(raw, None)
                 if frame is None:
-                    raise ValueError("Anti-warp renderer ended early.")
+                    raise AntiWarpFrameError("Anti-warp renderer ended early.")
                 if planar:
                     frame = planar_rgb(frame, pixels)
                 if len(frame) != pixels * 3:
-                    raise ValueError("Incomplete RGB24 frame.")
+                    raise AntiWarpFrameError("Incomplete RGB24 frame.")
                 i, step = divmod(index*n, count)
                 if i != interval:
                     if pending:
                         yield from flush()
                     if interval == -1:
-                        left = bytes(next(source))
+                        left = read_original()
                         interval = 0
-                        right = bytes(next(source))
+                        right = read_original()
                     while interval < i:
                         left = right
                         interval += 1
-                        right = bytes(next(source)) if interval + 1 < n else left
+                        right = read_original() if interval + 1 < n else left
                 if step == 0 or index + 1 in holds or i >= n - 1 or left == right:
                     if pending:
                         yield from flush()
@@ -277,8 +287,10 @@ class AdaptiveAntiWarp:
                         yield from flush()
             if pending:
                 yield from flush()
+            if next(source,None) is not None:
+                raise AntiWarpFrameError("Anti-warp source emitted extra frames.")
             if next(raw,None) is not None:
-                raise ValueError("Anti-warp renderer emitted extra frames.")
+                raise AntiWarpFrameError("Anti-warp renderer emitted extra frames.")
         finally:
             for stream in (raw, source):
                 close = getattr(stream, "close", None)

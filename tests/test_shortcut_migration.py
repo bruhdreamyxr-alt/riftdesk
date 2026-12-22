@@ -29,6 +29,8 @@ $flags=[Reflection.BindingFlags]'NonPublic,Static'
 $r=$t.GetMethod('RepairLegacyShortcut',$flags)
 $e=$t.GetMethod('EnsureDirectShortcut',$flags)
 $d=$t.GetMethod('ArchiveDuplicateShortcut',$flags)
+$id=$t.GetMethod('ReadShortcutIdentity',$flags)
+$repairId=$t.GetMethod('RepairCurrentIdentity',$flags)
 $old=[IO.Path]::Combine($base,'old.exe');$new=[IO.Path]::Combine($base,'new.exe');$other=[IO.Path]::Combine($base,'other.exe')
 [IO.File]::WriteAllBytes($old,[byte[]](1,2,3));[IO.File]::WriteAllBytes($new,[byte[]](4,5,6));[IO.File]::WriteAllBytes($other,[byte[]](7,8,9))
 $folder=[IO.Path]::Combine($base,'links');[IO.Directory]::CreateDirectory($folder)|Out-Null
@@ -62,9 +64,16 @@ if((Get-FileHash $unrelated).Hash -ne $unhash){throw 'unrelated bytes changed'}
 $direct=[IO.Path]::Combine($folder,'new-start.lnk')
 if(!(Invoke-Method $e @($direct,$new))){throw 'new link creation failed'}
 if((Read-Link $direct)[0] -ne $new){throw 'new link target invalid'}
+if((Invoke-Method $id @($direct)) -ne 'RiftDesk.Desktop' -or (Invoke-Method $id @($legacy)) -ne 'RiftDesk.Desktop'){throw 'app identity missing'}
+$current=New-Link 'existing-current.lnk' $new
+$currenthash=(Get-FileHash $current).Hash
+if(!(Invoke-Method $repairId @($current,$new,$backup)) -or (Invoke-Method $id @($current)) -ne 'RiftDesk.Desktop'){throw 'current identity repair failed'}
+$fixedhash=(Get-FileHash $current).Hash
+if(!(Invoke-Method $repairId @($current,$new,$backup)) -or (Get-FileHash $current).Hash -ne $fixedhash){throw 'identity repair not idempotent'}
+if(Invoke-Method $repairId @($unrelated,$new,$backup)){throw 'unrelated identity changed'}
 $dupe=New-Link 'RiftDesk (external tools).lnk' $new;$dupehash=(Get-FileHash $dupe).Hash
 if(!(Invoke-Method $d @($dupe,$new,$backup)) -or (Test-Path -LiteralPath $dupe)){throw 'duplicate not archived'}
-$copies=@(Get-ChildItem -LiteralPath $backup -File);if($copies.Count -ne 2 -or $dupehash -notin @($copies|ForEach-Object {(Get-FileHash $_.FullName).Hash})){throw 'duplicate backup not exact'}
+$copies=@(Get-ChildItem -LiteralPath $backup -File);if($copies.Count -ne 3 -or $dupehash -notin @($copies|ForEach-Object {(Get-FileHash $_.FullName).Hash})){throw 'duplicate backup not exact'}
 if(Invoke-Method $d @($custom,$new,$backup)){throw 'custom archived'}
 if(Invoke-Method $d @($unrelated,$new,$backup)){throw 'unrelated archived'}
 [Runtime.InteropServices.Marshal]::FinalReleaseComObject($shell)|Out-Null

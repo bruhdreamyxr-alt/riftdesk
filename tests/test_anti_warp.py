@@ -226,6 +226,16 @@ class TimedAntiWarpTest(unittest.TestCase):
         self.assertEqual(damaged, before)
         self.assertEqual(guard.repaired,3)
 
+    def test_truncated_and_extra_streams_fail_closed_at_eight_times(self):
+        from anti_warp import AntiWarpFrameError
+        a,b,c=drawing(),drawing(88),drawing(104)
+        guard=AdaptiveAntiWarp(W,H,8)
+        for frames,originals in (([a]*23,[a,b,c]),([a]*25,[a,b,c]),
+                                 ([a]*24,[a,b]),([a]*24,[a,b,c,a])):
+            with self.subTest(frames=len(frames),source=len(originals)):
+                with self.assertRaises(AntiWarpFrameError):
+                    list(guard.grid_frames(frames,originals,3,24,{}))
+
     def test_planar_stream_and_originals_exact(self):
         n, count = 3, 9
         original = [drawing(72),drawing(96),drawing(120)]

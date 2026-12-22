@@ -410,7 +410,7 @@ class Desktop(Studio):
         self.models = {}
         self.last_rows = None
         self.notice = tk.StringVar()
-        self.preset = tk.StringVar(value="Match source")
+        self.preset = tk.StringVar(value="Balanced")
         self.factor = tk.StringVar(value="2×")
         self.target = tk.StringVar(value="60")
         self.protect_cuts = tk.BooleanVar(value=True)
@@ -1559,6 +1559,29 @@ class Desktop(Studio):
         self.canvas.create_polygon([8, h - 11] + xy + [w - 8, h - 11], fill=_blend(PANEL, ACCENT, .19), outline="")
         self.canvas.create_line(xy, width=2, fill=LIVE, joinstyle="round")
 
+    def update_inline_monitor(self, live):
+        if live is None:
+            self.show_inline_render()
+            return
+        state = live["status"]
+        cancelling = str(live.get("message", "")).startswith("Cancelling")
+        progress = live.get("progress")
+        known = isinstance(progress, (int, float)) and math.isfinite(progress)
+        percent = min(100, max(0, progress)) if known else 0
+        phase = "Cancelling..." if cancelling else STATUS.get(state, "Rendering")
+        title = f"{phase} · {percent:.0f}%" if known else phase
+        total = live.get("totalFrames") or 0
+        frames = f'{live.get("frames") or 0:,}/{total:,} frames' if total else "Preparing frames"
+        speed = fps(live.get("processingFps"))
+        eta = clock(live.get("eta")) if state == "interpolating" else "-"
+        elapsed = clock(live.get("elapsed"))
+        eta_text = ("Stopping tools" if cancelling else
+                    "Finalizing export" if state == "encoding" else
+                    f"ETA {eta}" if eta != "-" else "ETA estimating")
+        detail = "  ·  ".join((frames, f"{speed} FPS" if speed != "-" else "FPS estimating",
+                            f"Elapsed {elapsed}", eta_text))
+        self.show_inline_render(title, detail, percent, cancelling=cancelling)
+
     def update_monitor(self, meta):
         self.resource_line(meta)
         if meta is None:
@@ -1973,6 +1996,7 @@ class Desktop(Studio):
         queued = next((j for j in jobs if j["status"] == "queued"), None)
         target = live or queued or (picked if not self.follow else None) or (jobs[0] if jobs else None)
         self.update_monitor(target)
+        self.update_inline_monitor(live)
         working = live or queued
         requested = bool(working and working["message"] == "Cancelling…") or (
             not live and self.is_importing() and self.stop_import.is_set())

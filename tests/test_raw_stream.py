@@ -32,7 +32,7 @@ class RawTests(unittest.TestCase):
                 stream = vs.vapoursynth_stream(base / "vspipe.exe", base / "rife.dll", base, src,
                                                 dst, 12, 4, Fraction(12), None, "2:2:2", noop,
                                                 lambda: False, cuts={2, 7, 12})
-            script = (base / "riftdesk.vpy").read_text(encoding="utf-8")
+            script = (base / "riftdesk-raw.vpy").read_text(encoding="utf-8")
             self.assertEqual((stream.pixel_format, stream.count), ("gbrp", 48))
             self.assertIn("before_cuts = frozenset([0, 5, 10])", script)
             self.assertIn("prop='_SceneChangeNext'", script)

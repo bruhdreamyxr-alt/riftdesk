@@ -55,6 +55,29 @@ class StudioLayoutTest(unittest.TestCase):
         self.assertEqual(ui.status_text.cget("text"), "Rendering")
         ui.queue_view([], [], True, False, False, queue_paused=True)
         self.assertEqual(ui.status_text.cget("text"), "Queue paused")
+    def test_inline_progress_and_cancel_controls(self):
+        root, ui = self.make_ui()
+        calls=[]
+        ui.inline_render_cancel.configure(command=lambda: calls.append("cancel"))
+        self.assertFalse(ui.inline_render_panel.winfo_manager())
+        for width,height in ((1210,790),(850,580),(980,720)):
+            ui.root.place(x=0,y=0,width=width,height=height)
+            ui.resize_view(SimpleNamespace(widget=ui.root,width=width,height=height))
+            ui.show_workspace("Interpolation")
+            ui.show_inline_render("Interpolating · 42%", "64/192 frames · 20 FPS · Elapsed 00:04 · ETA 00:06",42)
+            root.update_idletasks()
+            self.assertEqual(ui.inline_render_bar["value"],42)
+            self.assertTrue(ui.inline_render_panel.winfo_manager())
+            self.assertTrue(ui.inline_render_cancel.instate(["!disabled"]))
+            self.assertGreaterEqual(ui.inline_render_cancel.winfo_width(),ui.inline_render_cancel.winfo_reqwidth())
+            self.assertGreater(ui.viewport.winfo_height(),100)
+            ui.inline_render_cancel.invoke()
+            self.assertTrue(calls)
+            ui.show_inline_render("Cancelling...", "Stopping tools",42,cancelling=True)
+            self.assertTrue(ui.inline_render_cancel.instate(["disabled"]))
+            ui.show_inline_render()
+            self.assertFalse(ui.inline_render_panel.winfo_manager())
+
     def test_live_preview_retains_old_image_until_in_place_swap(self):
         root, ui = self.make_ui()
         ui.root.place(x=0, y=0, width=1050, height=700)

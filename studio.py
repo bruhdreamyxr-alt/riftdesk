@@ -1119,6 +1119,37 @@ class Studio:
         self.go.grid(row=0, column=1, sticky="e", ipadx=10)
         action.bind("<Configure>", lambda e: self.rate_note.configure(
                     wraplength=max(95,e.width-self.go.winfo_reqwidth()-34)))
+        self.inline_render_panel = active = tk.Frame(inner, bg=PANEL)
+        active.columnconfigure(0, weight=1)
+        self.inline_render_phase = self.label(active, "", STRONG, LIVE)
+        self.inline_render_phase.grid(row=0, column=0, sticky="w")
+        self.inline_render_cancel = self.button(active, "Cancel render", self.cancel_active,
+                                                 style="Stop", takefocus=True)
+        self.inline_render_cancel.grid(row=0, column=1, rowspan=2, sticky="e", padx=(8, 0))
+        self.inline_render_bar = ttk.Progressbar(active, maximum=100,
+                                                style="Render.Horizontal.TProgressbar")
+        self.inline_render_bar.grid(row=1, column=0, sticky="ew", pady=(4, 4))
+        self.inline_render_detail = self.label(active, "", SMALL, MUTED, justify="left")
+        self.inline_render_detail.grid(row=2, column=0, columnspan=2, sticky="ew")
+        active.bind("<Configure>", lambda e: self.inline_render_detail.configure(
+                    wraplength=max(100, e.width)))
+
+
+    def show_inline_render(self, title=None, detail="", progress=0, *, cancelling=False):
+        # The render controls mirror the queue's active job, not the selected clip.
+        # Hide the card entirely when idle so the source preview retains its space.
+        panel = self.inline_render_panel
+        if title is None:
+            panel.pack_forget()
+            self.inline_render_cancel.configure(state="disabled")
+            return
+        if not panel.winfo_manager():
+            panel.pack(fill="x", before=self.dashboard_action, pady=(0, 8))
+        self.inline_render_phase.configure(text=title, fg=WARN if cancelling else LIVE)
+        self.inline_render_detail.configure(text=detail)
+        self.inline_render_bar["value"] = progress
+        self.inline_render_cancel.configure(text="Cancelling..." if cancelling else "Cancel render",
+                                            state="disabled" if cancelling else "normal")
 
     def workspace_changed(self):
         self.schedule_redraw()
@@ -1222,7 +1253,7 @@ class Studio:
                      fg=MUTED, relief="flat", highlightthickness=0, font=SMALL).pack(fill="x", pady=(6, 0))
         summary = self._card(layout, 0, 1, "Export summary", "stack")
         self.label(summary, "PRESET", ("Segoe UI Semibold", -11), MUTED).pack(anchor="w")
-        self.encoding_preset_label = self.label(summary, "Match source", TITLE)
+        self.encoding_preset_label = self.label(summary, "Balanced", TITLE)
         self.encoding_preset_label.pack(anchor="w", pady=(3, 12))
         self.label(summary, "AUDIO", ("Segoe UI Semibold", -11), MUTED).pack(anchor="w")
         self.encoding_audio_label = self.label(summary, "Preserve audio", STRONG)

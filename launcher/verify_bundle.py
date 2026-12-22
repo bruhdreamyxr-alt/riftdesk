@@ -41,7 +41,7 @@ def check(folder):
         order = [model["id"] for model in desktop.ranked_models(app.config()["models"]).values()]
         assert order == ["v426", "rife-v4.26-large", "rifevs", "rife-v4.25", "rife-v4.25-heavy", "rife-v4.25-lite"], order
         assert not any(key.startswith("rife-v4.22") for key in order)
-        assert gui.preset.get() == "Match source"
+        assert gui.preset.get() == "Balanced"
         assert app.vs_ready and not app.dain_ready
         sample = ROOT / "Samples/RiftDesk Demo 12fps.mp4"
         source = folder / "short clip.mp4"
