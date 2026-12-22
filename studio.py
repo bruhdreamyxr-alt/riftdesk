@@ -1280,7 +1280,11 @@ class Studio:
             updates = self._card(layout, 0, 1, "App updates", "setup",tight=True)
             self.signed_status_label=self.label(updates,self.signed_status,SMALL,MUTED,justify="left",wraplength=245)
             self.signed_status_label.pack(fill="x",pady=(0,6))
-            updates.bind("<Configure>",lambda e:self.signed_status_label.configure(wraplength=max(100,e.width)),add="+")
+            def fit_update_status(e):
+                width=max(100,e.width)
+                if int(self.signed_status_label.cget("wraplength"))!=width:
+                    self.signed_status_label.configure(wraplength=width)
+            updates.bind("<Configure>",fit_update_status,add="+")
             self.signed_progressbar=ttk.Progressbar(updates,maximum=100,style="Render.Horizontal.TProgressbar")
             self.signed_actions=tk.Frame(updates,bg=PANEL)
             self.signed_actions.pack(fill="x")
@@ -1318,7 +1322,12 @@ class Studio:
             "Shows rendering status, model and target FPS on your Discord profile. Never shares filenames or paths. Requires Discord desktop.",
             SMALL,MUTED,wraplength=245,justify="left")
         self.presence_privacy_note.pack(fill="x",pady=(6,5))
-        discord.bind("<Configure>",lambda e:self.presence_privacy_note.configure(wraplength=max(100,e.width)),add="+")
+        if getattr(self,"public_setup",False):
+            def fit_discord_note(e):
+                width=max(100,e.width)
+                if int(self.presence_privacy_note.cget("wraplength"))!=width:
+                    self.presence_privacy_note.configure(wraplength=width)
+            discord.bind("<Configure>",fit_discord_note,add="+")
         self.presence_status=self.label(discord,
             "Off" if available else "Unavailable — app identity not configured.",
             SMALL,MUTED,wraplength=245,justify="left")
