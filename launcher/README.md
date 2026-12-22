@@ -68,3 +68,14 @@ Compare the first run separately from the median of the five warm runs. These ti
 Setup checks for complete EXE updates using the pinned GitHub repository and verifies the GitHub asset digest. A private release needs an authenticated GitHub CLI. The old source-only updater remains available for compatible source trees. Older folder builds have a fixed allowlist that omits new modules, so migrate those installations with the standalone EXE.
 
 See [the Vulkan build notes](../native/README.md) when changing the native worker.
+
+## 1.0.1 compatibility bridge (official 0.8.5 updater only)
+
+Build and independently verify the actual public `RiftDesk-Setup.exe` first. Then pin its exact SHA-256 when building the legacy asset in a new output directory:
+
+~~~powershell
+$hash = (Get-FileHash C:\Build\dist\RiftDesk-Setup.exe -Algorithm SHA256).Hash
+py -3.14 -B launcher/build_migration.py C:\Build\dist\RiftDesk-Setup.exe C:\Build\dist\RiftDesk.exe --setup-sha $hash
+~~~
+
+The bridge's appended ZIP carries only `VERSION` for 0.8.5 updater compatibility; the actual setup bytes are a pinned compiled resource. `--smoke-ui` verifies them resource-only and requires no Python. `--post-update` is specifically for the legacy updater: it checks the one exact official 0.8.5 backup, preserves that executable under a unique filename, requests explicit migration consent and invokes setup with the bounded `--legacy-migration` readiness handshake. Any failure or declined setup returns nonzero, prompting the old updater's rollback. The future manual update path remains `RiftDesk-Setup.exe`; never rename or alias the compatibility bridge as the general installer.

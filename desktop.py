@@ -2926,6 +2926,26 @@ def self_test():
     print("RiftDesk native staging and monitor formatting: PASS")
 
 
+def signal_migration_ready():
+    """A legacy bridge can request one bounded UI-startup acknowledgement.
+    This uses a randomly named local event, not any caller-supplied file path.
+    Normal launches have no handshake and no side effect.
+    """
+    name=os.environ.pop("RIFTDESK_MIGRATION_READY_EVENT", "")
+    if os.name!="nt" or not re.fullmatch(r"Local\\RiftDeskMigrationReady-[a-f0-9]{32}",name):return
+    import ctypes
+    from ctypes import wintypes
+    kernel=ctypes.WinDLL("kernel32",use_last_error=True)
+    kernel.OpenEventW.argtypes=(wintypes.DWORD,wintypes.BOOL,wintypes.LPCWSTR)
+    kernel.OpenEventW.restype=wintypes.HANDLE
+    kernel.SetEvent.argtypes=(wintypes.HANDLE,);kernel.SetEvent.restype=wintypes.BOOL
+    kernel.CloseHandle.argtypes=(wintypes.HANDLE,);kernel.CloseHandle.restype=wintypes.BOOL
+    handle=kernel.OpenEventW(2,False,name)
+    if handle:
+        try:kernel.SetEvent(handle)
+        finally:kernel.CloseHandle(handle)
+
+
 def main(argv=None):
     args = parse_args(argv)
     if args.smoke_test:
@@ -2957,6 +2977,8 @@ def main(argv=None):
             print("RiftDesk native Tk window constructed: PASS")
             root.destroy()
         else:
+            root.update_idletasks()
+            signal_migration_ready()
             root.mainloop()
     finally:
         if window is None:

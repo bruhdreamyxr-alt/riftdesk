@@ -1,12 +1,12 @@
-# RiftDesk 1.0
+# RiftDesk 1.0.1
 
 **Frame interpolation with a workflow built for video editing.** Turn lower-frame-rate footage into higher-frame-rate video with local RIFE inference, precise output controls, real motion previews and a dedicated render queue.
 
-[Download v1.0.0 (Windows)](https://github.com/bruhdreamyxr-alt/riftdesk/releases/download/v1.0.0/RiftDesk-Setup.exe) | [Releases](https://github.com/bruhdreamyxr-alt/riftdesk/releases) · [First-run guide](START-HERE.md) · [What's new in 1.0](RELEASE-NOTES-1.0.0.md) · [Security and third-party notices](THIRD-PARTY-NOTICES.md)
+[Download v1.0.1 (Windows)](https://github.com/bruhdreamyxr-alt/riftdesk/releases/download/v1.0.1/RiftDesk-Setup.exe) | [Releases](https://github.com/bruhdreamyxr-alt/riftdesk/releases) · [First-run guide](START-HERE.md) · [What's new in 1.0](RELEASE-NOTES-1.0.0.md) · [1.0.1 legacy migration](RELEASE-NOTES-1.0.1.md) · [Security and third-party notices](THIRD-PARTY-NOTICES.md)
 
 > **Release format:** the public distribution is `RiftDesk-Setup.exe`, a small native Windows launcher with the app's own files. It does not redistribute Python, FFmpeg, upstream RIFE/model binaries, VapourSynth or Microsoft runtime DLLs. The public setup requires an official installed Python and explicitly approved local dependencies. Builds are verified before launch; installer/update publication is handled by the maintainer after review. Full dependency-bundled EXEs are for private local testing only.
 
-**Upgrading from 0.8.x?** Older bundled builds may display `GitHub did not provide a unique RiftDesk.exe release`. This is expected for the new external-tools release: finish current renders and close the old app, then download [RiftDesk-Setup.exe](https://github.com/bruhdreamyxr-alt/riftdesk/releases/download/v1.0.0/RiftDesk-Setup.exe) directly, verify the published SHA-256, and choose Install or Portable. The separate v1 installation leaves the older executable and existing media intact. Approve the first-run dependency setup once; future v1 update notices open the official releases page.
+**Upgrading from official 0.8.5?** The 1.0.1 release restores the old Check for updates path. Finish current renders, then use **Setup -> Check for updates** and confirm the migration. The legacy-only `RiftDesk.exe` bridge preserves the exact previous executable before opening the new setup. If setup is cancelled or cannot start, the updater restores 0.8.5. Private/test versions should instead use [RiftDesk-Setup.exe](https://github.com/bruhdreamyxr-alt/riftdesk/releases/download/v1.0.1/RiftDesk-Setup.exe) directly. The prior 1.0.0 release may have displayed `GitHub did not provide a unique RiftDesk.exe release`; 1.0.1 resolves discovery for official 0.8.5.
 
 ## The workspace
 
@@ -40,7 +40,7 @@ The release includes the three audited native helper binaries with source and li
 ## Getting started (Windows x64)
 
 1. Install **official CPython 3.14 x64 with Tcl/Tk** from [python.org](https://www.python.org/downloads/windows/) if not present. The launcher checks the installed Python executable/DLL's Authenticode trust, publisher, architecture and version and tests Tk. It does not install Python or elevate privileges.
-2. Download `RiftDesk-Setup.exe` from the official [v1.0.0 release](https://github.com/bruhdreamyxr-alt/riftdesk/releases/tag/v1.0.0). Verify its SHA-256 against the release information. Open it and choose per-user installation or portable mode. Older bundled installations are left in place.
+2. Download `RiftDesk-Setup.exe` from the official [v1.0.1 release](https://github.com/bruhdreamyxr-alt/riftdesk/releases/tag/v1.0.1). Verify its SHA-256 against the release information. Open it and choose per-user installation or portable mode. Older bundled installations are left in place.
 3. Open **Settings → Manage tools & updates**. Choose **Get media tools** for the pinned [Gyan FFmpeg 8.1.1](https://github.com/GyanD/codexffmpeg/releases/tag/8.1.1) download (about 240.5 MiB), **Get RIFE models** for the pinned [TNTwise 20250112 release](https://github.com/TNTwise/rife-ncnn-vulkan/releases/tag/20250112) selection (about 81.2 MiB), or explicitly select trusted installed FFmpeg tools. Downloads are opt-in, hash-verified, bounded and stored separately from the app cache; no system install or PATH changes.
 4. Choose **Try sample** or add an SDR video. Start with RIFE 4.26, 2x, Auto GPU and Match source. Use Compatible MP4 for everyday playback and smaller files. Check a short sample on difficult motion before starting a full render.
 
@@ -72,3 +72,7 @@ These are planned, not features already shipped.
 Use official CPython 3.14 x64 with Tcl/Tk. From a trusted source checkout, run `py -3.14 -B desktop.py`. For the external-tools release build run `py -3.14 -B launcher/build_public.py <new-output-dir>/RiftDesk-Setup.exe`. Optional audited native helper packaging and first-party cache validation are documented in [launcher/README.md](launcher/README.md). `launcher/build_standalone.py --private-test` is only for approved private local test payloads; do not publish the dependency bundle. Run source tests using `py -3.14 -B -m unittest discover -s tests -v`.
 
 See [third-party notices](THIRD-PARTY-NOTICES.md) for exact component provenance and obligations.
+
+## Updating from official 0.8.5
+
+Use the old app's **Setup → Check for updates** to migrate once to 1.0.1. The asset `RiftDesk.exe` is an explicitly compatible migration bridge that preserves the exact verified official 0.8.5 executable before opening the real new setup. If you decline or setup cannot start, the legacy updater restores the old executable. Always use `RiftDesk-Setup.exe` for new installs and future manual updates. Unknown/private legacy versions should use the setup directly. [Migration details](RELEASE-NOTES-1.0.1.md).

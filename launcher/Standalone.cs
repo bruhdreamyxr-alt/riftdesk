@@ -494,8 +494,14 @@ internal static class Standalone
         return dialog;
     }
 
-    static DialogResult Setup() {
-        using (var dialog = SetupWindow(File.Exists(Installed))) return dialog.ShowDialog();
+    static DialogResult Setup(bool migration=false) {
+        using (var dialog = SetupWindow(File.Exists(Installed))) {
+            if (!migration) return dialog.ShowDialog();
+            using (var timer = new System.Windows.Forms.Timer { Interval=120000 }) {
+                timer.Tick += delegate {timer.Stop();dialog.DialogResult=DialogResult.Cancel;dialog.Close();};
+                timer.Start();return dialog.ShowDialog();
+            }
+        }
     }
 
     static void PrepareFiles(string root, string build, bool check, bool install, bool update,
@@ -582,11 +588,18 @@ internal static class Standalone
         portable = true;
 #endif
         bool postUpdate = Array.IndexOf(args, "--post-update") >= 0;
+#if PUBLIC_SETUP
+        bool migration = Array.IndexOf(args, "--legacy-migration") >= 0;
+        args = Array.FindAll(args, a => a != "--legacy-migration");
+#else
+        bool migration = false;
+#endif
         args = Array.FindAll(args, a => a != "--portable" && a != "--post-update");
         bool verify = args.Length > 0 && args[0] == "--verify-bundle";
         bool check = verify || Array.IndexOf(args,"--smoke-test") >= 0 ||
                      Array.IndexOf(args,"--smoke-ui") >= 0 || Array.IndexOf(args,"--launcher-self-test") >= 0;
         try {
+            if(migration && (check || postUpdate || Array.IndexOf(args,"--uninstall")>=0))return 2;
             // Stable identity across installed and portable RiftDesk builds.
             // The changing build path of pythonw.exe must never become the app ID.
             string appId = "RiftDesk.Desktop";
@@ -624,8 +637,8 @@ internal static class Standalone
             }
 #endif
             if (!installed && !portable && !check && !postUpdate) {
-                var choice = Setup();
-                if (choice == DialogResult.Cancel) return 0;
+                var choice = Setup(migration);
+                if (choice != DialogResult.Yes && choice != DialogResult.No) return migration ? 2 : 0;
                 install = choice == DialogResult.Yes;
             }
             if (check) PrepareFiles(root,build,true,false,false,null);
@@ -644,6 +657,7 @@ internal static class Standalone
 #if PUBLIC_SETUP
             PublicRuntime.CleanEnvironment(start);
             start.EnvironmentVariables["RIFTDESK_PUBLIC_SETUP"] = "1";
+            start.EnvironmentVariables.Remove("RIFTDESK_MIGRATION_READY_EVENT");
 #else
             start.EnvironmentVariables["TCL_LIBRARY"] = Path.Combine(runtime,"tcl","tcl8.6");
             start.EnvironmentVariables["TK_LIBRARY"] = Path.Combine(runtime,"tcl","tk8.6");
@@ -662,6 +676,24 @@ internal static class Standalone
             start.Arguments = "-I -B -X utf8 " + Quote(Path.Combine(root, verify ? "verify_bundle.py" : "RiftDesk.pyw"));
 #endif
             for (int i = verify ? 1 : 0; i < args.Length; ++i) start.Arguments += " " + Quote(args[i]);
+            if(migration) {
+                string name=@"Local\RiftDeskMigrationReady-"+Guid.NewGuid().ToString("N");
+                bool created;
+                using(var ready=new EventWaitHandle(false,EventResetMode.ManualReset,name,out created)) {
+                    if(!created)return 2;
+                    start.EnvironmentVariables["RIFTDESK_MIGRATION_READY_EVENT"]=name;
+                    using(var child=PrepareAndOpen(root,build,install,false,start)) {
+                        if(child==null)return 2;
+                        var wait=Stopwatch.StartNew();
+                        while(wait.ElapsedMilliseconds<30000) {
+                            if(ready.WaitOne(100))return 0;
+                            if(child.HasExited)return 2;
+                        }
+                        try {child.Kill();child.WaitForExit(5000);}catch{}
+                        return 2;
+                    }
+                }
+            }
             using (var child = check ? Process.Start(start) :
                    PrepareAndOpen(root, build, install, postUpdate && installed, start)) {
                 if (child == null) throw new IOException("Cannot launch the included runtime.");
